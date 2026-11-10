@@ -463,7 +463,7 @@ function computeAutoStaples(cal) {
     if (!v) return;
     if (typeof v === "string") return add(v, date);
     if (Array.isArray(v)) return v.forEach(x => walk(x, date));
-    if (typeof v === "object" && !v.leftover) add(v.id || v.recipeId, date);
+    if (typeof v === "object" && !v.leftover && v.id !== "ate-out") add(v.id || v.recipeId, date);
   };
   for (const [date, slots] of Object.entries(cal || {})) {
     if (date < lo || date > hi || !slots || typeof slots !== "object") continue;
@@ -7612,6 +7612,13 @@ const PANTRY_REVIEW_SEEN_KEY = "recipebook_pantry_review_seen_v1";
 const MEAL_SLOTS = ["breakfast","lunch","dinner","snack"];
 const MEAL_LABELS = { breakfast:"🌅 Breakfast", lunch:"☀️ Lunch", dinner:"🌙 Dinner", snack:"🍎 Snack" };
 const SLOT_COLORS = { breakfast:"#e8a020", lunch:"#5a9a3a", dinner:"#4a6aaa", snack:"#aa4a8a" };
+// "Ate out" is a calendar entry with a reserved recipe id. It syncs like any
+// other row (calendar.recipe_id has no FK) and every recipe lookup outside
+// the Calendar tab finds no recipe, so shopping, auto-deduct, readiness and
+// cook mode skip it on their own.
+const ATE_OUT_ID = "ate-out";
+const ATE_OUT_RECIPE = { id: ATE_OUT_ID, title: "🍴 Ate out", ingredients: [], steps: [], tags: ["ate-out"], categories: [], servings: 1, isAteOut: true };
+const isAteOut = e => !!e && e.id === ATE_OUT_ID;
 
 function loadCalendar() {
   try { const r=localStorage.getItem(CAL_KEY); if(r) return JSON.parse(r); } catch {}
@@ -8059,7 +8066,8 @@ function AdaptModal({ recipe, onSaveRecipe, onEditNew, onClose }) {
   );
 }
 
-function CalendarTab({ recipes, version, onQuickAddRecipe, onStartMealCook }) {
+function CalendarTab({ recipes: baseRecipes, version, onQuickAddRecipe, onStartMealCook }) {
+  const recipes = useMemo(()=>[...(baseRecipes||[]), ATE_OUT_RECIPE],[baseRecipes]);
   const [calData, setCalData] = useState(()=>loadCalendar());
   useEffect(()=>{ if(version>0) setCalData(loadCalendar()); },[version]);
   const today = new Date();
@@ -8095,7 +8103,7 @@ function CalendarTab({ recipes, version, onQuickAddRecipe, onStartMealCook }) {
   const [sidePicker, setSidePicker] = useState(null); // {dk, slot, member}
   function addMeal(dk,slot,recipeId,servings=1,isLeftover=false,forMember=null) {
     setCalData(d=>{
-      const arr=getSlotArr(d,dk,slot);
+      const arr=getSlotArr(d,dk,slot).filter(e=>!isAteOut(e));
       if(arr.some(e=>e.id===recipeId)) return d; // already there
       const entry={id:recipeId,servings,leftover:isLeftover};
       if(forMember) entry.forMember=forMember;
@@ -8112,6 +8120,10 @@ function CalendarTab({ recipes, version, onQuickAddRecipe, onStartMealCook }) {
       return updated;
     });
   }
+  // Replaces whatever was planned in the slot: the plan didn't happen.
+  function markAteOut(dk,slot) {
+    setCalData(d=>({...d,[dk]:{...(d[dk]||{}),[slot]:[{id:ATE_OUT_ID,servings:1,leftover:false}]}}));
+  }
   function clearMeal(dk,slot) {
     setCalData(d=>{
       const day={...(d[dk]||{})}; delete day[slot];
@@ -8122,7 +8134,7 @@ function CalendarTab({ recipes, version, onQuickAddRecipe, onStartMealCook }) {
   }
   function assignWithLeftovers(dk,slot,recipeId,servings,leftoverSlot,leftoverDays,forMember=null) {
     setCalData(d=>{
-      const arr=getSlotArr(d,dk,slot);
+      const arr=getSlotArr(d,dk,slot).filter(e=>!isAteOut(e));
       const fm=forMember?{forMember}:{};
       let u={...d,[dk]:{...(d[dk]||{}),[slot]:arr.some(e=>e.id===recipeId)?arr:[...arr,{id:recipeId,servings,leftover:false,...fm}]}};
       for(let i=1;i<=leftoverDays;i++){
@@ -8204,7 +8216,8 @@ function CalendarTab({ recipes, version, onQuickAddRecipe, onStartMealCook }) {
                     {slotEntries.length===0&&<span style={{fontSize:12,color:"var(--ink-light)",fontStyle:"italic"}}>Nothing planned</span>}
                   </div>
                   <div style={{display:"flex",alignItems:"center",gap:6}}>
-                    {slotEntries.length>0 && <button className="btn btn-sm btn-outline" style={{fontSize:11}} title="Start cook mode for everything in this slot" onClick={()=>onStartMealCook(slotEntries.map(e=>({id:e.id,servings:e.servings})))}>👨‍🍳 Cook</button>}
+                    {slotEntries.some(e=>!isAteOut(e)) && <button className="btn btn-sm btn-outline" style={{fontSize:11}} title="Start cook mode for everything in this slot" onClick={()=>onStartMealCook(slotEntries.filter(e=>!isAteOut(e)).map(e=>({id:e.id,servings:e.servings})))}>👨‍🍳 Cook</button>}
+                    {!slotEntries.some(isAteOut) && <button className="btn btn-sm btn-outline" style={{fontSize:11}} title={slotEntries.length?"Replace what's planned with Ate out":"Mark this meal as eaten out"} onClick={()=>markAteOut(dk,slot)}>🍴 Ate out</button>}
                     <button className="btn btn-sm btn-outline" style={{fontSize:11}} onClick={()=>setAssignModal({dateKey:dk,slot})}>+ Add</button>
                   </div>
                 </div>
@@ -8214,7 +8227,9 @@ function CalendarTab({ recipes, version, onQuickAddRecipe, onStartMealCook }) {
                   return (
                     <div key={entry.id||ei} style={{display:"flex",alignItems:"center",gap:10,padding:"8px 12px",borderBottom:ei<slotEntries.length-1?`1px solid ${SLOT_COLORS[slot]}22`:"none"}}>
                       <div style={{flex:1,minWidth:0}}>
-                        {!recipe?(
+                        {isAteOut(entry)?(
+                          <div style={{fontFamily:"'Playfair Display',serif",fontSize:14,fontWeight:700}}>{ATE_OUT_RECIPE.title}</div>
+                        ):!recipe?(
                           <div style={{fontSize:13,color:"var(--rust)",fontStyle:"italic"}}>⚠ Recipe not found</div>
                         ):(
                           <div>
@@ -8269,7 +8284,7 @@ function CalendarTab({ recipes, version, onQuickAddRecipe, onStartMealCook }) {
               })}
             </div>
           </div>
-          <button className="btn btn-sm" style={{fontSize:12,background:"white",color:"var(--saffron)",border:"none",fontWeight:700,flexShrink:0}} onClick={()=>onStartMealCook(tonightDinnerArr.map(e=>({id:e.id,servings:e.servings})))}>👨‍🍳 Cook</button>
+          {tonightDinnerArr.some(e=>!isAteOut(e))&&<button className="btn btn-sm" style={{fontSize:12,background:"white",color:"var(--saffron)",border:"none",fontWeight:700,flexShrink:0}} onClick={()=>onStartMealCook(tonightDinnerArr.filter(e=>!isAteOut(e)).map(e=>({id:e.id,servings:e.servings})))}>👨‍🍳 Cook</button>}
         </div>
       )}
 
@@ -8429,7 +8444,7 @@ function CalendarTab({ recipes, version, onQuickAddRecipe, onStartMealCook }) {
       {assignModal&&(
         <AssignMealModal
           dateKey={assignModal.dateKey} slot={assignModal.slot}
-          recipes={recipes} currentIds={(()=>{const e=calData[assignModal.dateKey]?.[assignModal.slot];return Array.isArray(e)?e.map(x=>x.id):(e?[e.id]:[]);})()}
+          recipes={baseRecipes||[]} currentIds={(()=>{const e=calData[assignModal.dateKey]?.[assignModal.slot];return Array.isArray(e)?e.map(x=>x.id):(e?[e.id]:[]);})()}
           onQuickAddRecipe={onQuickAddRecipe}
           onAssign={(recipeId,servings,leftoverSlot,leftoverDays,forMember)=>{
             if(leftoverSlot&&leftoverDays>0) assignWithLeftovers(assignModal.dateKey,assignModal.slot,recipeId,servings,leftoverSlot,leftoverDays,forMember);
@@ -8440,7 +8455,7 @@ function CalendarTab({ recipes, version, onQuickAddRecipe, onStartMealCook }) {
         />
       )}
       {sidePicker&&(
-        <SidePickerModal member={sidePicker.member} recipes={recipes}
+        <SidePickerModal member={sidePicker.member} recipes={baseRecipes||[]}
           onPick={r=>{ addMeal(sidePicker.dk,sidePicker.slot,r.id,1,false,sidePicker.member.id); setSidePicker(null); }}
           onClose={()=>setSidePicker(null)} />
       )}
