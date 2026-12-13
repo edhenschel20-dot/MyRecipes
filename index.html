@@ -7795,7 +7795,7 @@ async function fetchHousehold() {
 }
 async function saveHouseholdMember(m) {
   const row = { id: m.id, kind: m.kind || "person", name: m.name, sort: m.sort || 0, loves: m.loves || [], wont_eat: m.wont_eat || [],
-    trying: m.trying || [], plain: !!m.plain, notes: m.notes || "", updated_at: new Date().toISOString() };
+    trying: m.trying || [], plain: !!m.plain, heat: m.heat || null, notes: m.notes || "", updated_at: new Date().toISOString() };
   await sbUpsert("household_member", [row]);
   HOUSEHOLD = [...HOUSEHOLD.filter(x => x.id !== row.id), row].sort((a, b) => (a.sort || 0) - (b.sort || 0));
   try { localStorage.setItem(HOUSEHOLD_KEY, JSON.stringify(HOUSEHOLD)); } catch {}
@@ -7812,6 +7812,7 @@ function householdSummary() {
     const bits = [];
     if ((p.wont_eat || []).length) bits.push(`won't eat ${p.wont_eat.join(", ")}`);
     if (p.plain) bits.push("keeps it plain (sauces, cheese and spice on the side)");
+    if (p.heat) bits.push(p.heat === "none" ? "no spicy heat at all" : `likes ${p.heat} heat`);
     if ((p.loves || []).length) bits.push(`loves ${p.loves.join(", ")}`);
     if ((p.trying || []).length) bits.push(`is starting to try ${p.trying.join(", ")}`);
     if (p.notes) bits.push(p.notes);
@@ -7835,7 +7836,7 @@ function memberConflicts(recipe, members) {
   return (members || householdPeople()).map(m => ({
     member: m,
     hits: (m.wont_eat || []).filter(t => t && wontEatRe(t).test(text)),
-    spicy: !!m.plain && SPICY_RE.test(text),
+    spicy: (!!m.plain || m.heat === "none") && SPICY_RE.test(text),
   })).filter(c => c.hits.length || c.spicy);
 }
 function conflictLabel(c) {
@@ -7895,6 +7896,10 @@ function MemberCard({ member, onSaved }) {
         )}
       </div>
       {!isKitchen && <>
+        {label("Heat level")}
+        <div style={{display:"flex",flexWrap:"wrap",gap:6}}>
+          {HEAT_LEVELS.map(([k, t]) => <button key={k} className={`btn btn-sm ${m.heat === k ? "btn-primary" : "btn-outline"}`} onClick={() => set("heat", m.heat === k ? null : k)}>{t}</button>)}
+        </div>
         {label("Won't eat — meals with these get flagged")}
         <ChipEditor values={m.wont_eat} onChange={v => set("wont_eat", v)} placeholder="e.g. rice, mushrooms" color="#f6d5cf" />
         {label("Loves")}
@@ -7991,16 +7996,38 @@ function SidePickerModal({ member, recipes, onPick, onClose }) {
   );
 }
 
-// Make a recipe work for one person: a plate note for them, or a rewrite.
+// Heat levels a person can have; used by Adapt and the AI prompts.
+const HEAT_LEVELS = [["none", "No heat"], ["mild", "Mild"], ["medium", "Medium"], ["hot", "Hot"]];
+
+// Make a recipe work for one or more people: a plate note, a split-batch plan,
+// a split-batch version of the recipe, or a rewrite for everyone.
 function AdaptModal({ recipe, onSaveRecipe, onEditNew, onClose }) {
   const cs = memberConflicts(recipe);
   const people = householdPeople();
-  const [who, setWho] = useState((cs[0] && cs[0].member.id) || (people[0] && people[0].id));
+  const [sel, setSel] = useState(() => {
+    const s = cs.map(c => c.member.id);
+    return s.length ? s : (people[0] ? [people[0].id] : []);
+  });
+  // Heat for this cook only; starts from each person's saved level.
+  const [heat, setHeat] = useState(() => Object.fromEntries(people.map(p => [p.id, p.heat || (p.plain ? "none" : "")])));
   const [busy, setBusy] = useState("");
   const [err, setErr] = useState("");
   const [note, setNote] = useState("");
-  const person = people.find(p => p.id === who);
-  const avoid = person ? [...(person.wont_eat || []), ...(person.plain ? ["spicy heat (keep it plain)"] : [])] : [];
+  const chosen = people.filter(p => sel.includes(p.id));
+  const person = chosen.length === 1 ? chosen[0] : null;
+  const multi = chosen.length > 1;
+  const avoidFor = p => [...(p.wont_eat || []), ...(p.plain || heat[p.id] === "none" ? ["spicy heat (keep it plain)"] : [])];
+  function needsLine(p) {
+    const bits = [];
+    const h = heat[p.id];
+    if (h) bits.push(h === "none" ? "no heat at all" : `${h} heat`);
+    if ((p.wont_eat || []).length) bits.push(`won't eat ${p.wont_eat.join(", ")}`);
+    if (p.plain) bits.push("keeps it plain: sauces, glazes and cheese left off or on the side");
+    return `- ${p.name}: ${bits.join("; ") || "eats it as written"}`;
+  }
+  const needs = chosen.map(needsLine).join("\n");
+  const names = chosen.map(p => p.name).join(", ");
+  function toggle(id) { setNote(""); setErr(""); setSel(s => s.includes(id) ? s.filter(x => x !== id) : [...s, id]); }
   async function ask(prompt, max) {
     const res = await fetch(`${SUPABASE_URL}/functions/v1/claude-sync`, {
       method: "POST",
@@ -8011,52 +8038,104 @@ function AdaptModal({ recipe, onSaveRecipe, onEditNew, onClose }) {
     if (w.error) throw new Error(w.error);
     return (w.data.content || []).map(b => b.text || "").join("").trim();
   }
-  const recipeText = `Recipe: ${recipe.title}\nServes ${recipe.servings || 4}\nIngredients:\n${(recipe.ingredients || []).join("\n")}\nSteps:\n${(recipe.steps || []).join("\n")}`;
+  const recipeText = `Recipe: ${recipe.title}\nServes ${recipe.servings || 4}\nIngredients:\n${(recipe.ingredients || []).join("\n")}\nSteps:\n${(recipe.steps || []).join("\n")}\nNotes:\n${recipe.notes || ""}`;
+  const splitRules = `This is cooked once as one batch and divided between these people:\n${needs}\n`
+    + `Keep every shared step once and say at which step to divide the batch. Split the batch into roughly even shares unless the recipe suggests otherwise. `
+    + `Make each person's sauce, glaze or seasoning in an amount scaled to their share, never a full batch for one portion. `
+    + `If the recipe already has a hot and mild split, build on it: "medium" sits between them (for example, part of the hot amount). `
+    + `"No heat" or "keeps it plain" means that portion is pulled out before any spicy or sauced step, with any glaze left off or served on the side.`;
   async function splitPlate() {
     setBusy("plate"); setErr("");
     try {
-      const t = await ask(`${householdSummary()}\n\n${recipeText}\n\n${person.name} won't eat: ${avoid.join(", ") || "nothing listed"}. Everyone else is having this recipe as written. In 2 or 3 short sentences, tell the cook how to plate ${person.name}'s portion: what to leave off or set aside before it's added, and one easy side or base to give ${person.name} instead, using equipment and ingredients this kitchen likely has. Start with "${person.name}'s plate:". Plain text only.`, 300);
+      const p = person;
+      const t = await ask(`${householdSummary()}\n\n${recipeText}\n\n${p.name} won't eat: ${avoidFor(p).join(", ") || "nothing listed"}. Everyone else is having this recipe as written. In 2 or 3 short sentences, tell the cook how to plate ${p.name}'s portion: what to leave off or set aside before it's added, and one easy side or base to give ${p.name} instead, using equipment and ingredients this kitchen likely has. Start with "${p.name}'s plate:". Plain text only.`, 300);
       setNote(t.replace(/```/g, "").trim());
     } catch (e) { setErr(e.message); }
+    setBusy("");
+  }
+  async function splitNote() {
+    setBusy("split"); setErr("");
+    try {
+      const t = await ask(`${householdSummary()}\n\n${recipeText}\n\n${splitRules}\n\nWrite a short plan for the cook. First line: "Split batch (${names}):". Then one line saying when to divide the batch, then one line per person starting with their name and a colon, saying exactly what their portion gets, with amounts. Plain text, no markdown, under 120 words.`, 500);
+      setNote(t.replace(/```/g, "").replace(/\*\*/g, "").trim());
+    } catch (e) { setErr(e.message); }
+    setBusy("");
+  }
+  async function splitVersion() {
+    setBusy("splitv"); setErr("");
+    try {
+      const t = await ask(`${householdSummary()}\n\n${recipeText}\n\n${splitRules}\n\nRewrite the recipe as a split-batch version for Cook Mode. Shared steps stay as they are. At the split, give each person their own step that starts with their name, like "Chris's portion: ..." or "Sue's portion: ...", in the order they're done. Label per-person ingredients in the ingredient list, like "1 tbsp sriracha (Ed's glaze)", with amounts scaled to that share. Return ONLY a JSON object, no markdown, with fields title, description, servings, prepTime, cookTime, ingredients (array of strings), steps (array of strings), notes. The title is the original title plus " (split: ${names})".`, 4000);
+      const s = t.indexOf("{"), e = t.lastIndexOf("}");
+      const j = JSON.parse(t.slice(s, e + 1));
+      onEditNew({ ...recipe, ...j, id: uid(), photos: [], photo: null, rating: null, staple: false, favorite: false,
+        tags: [...new Set([...(recipe.tags || []), "adapted", "split-batch"])], source: recipe.source || "", key_ingredients: undefined });
+    } catch (e) { setErr("Couldn't build the split version: " + e.message); }
     setBusy("");
   }
   async function rewrite() {
     setBusy("rewrite"); setErr("");
     try {
-      const t = await ask(`${householdSummary()}\n\n${recipeText}\n\nRewrite this recipe so ${person.name} can eat it: remove or replace ${avoid.join(", ")}, keeping the dish as close to the original as possible. Return ONLY a JSON object, no markdown, with fields title, description, servings, prepTime, cookTime, ingredients (array of strings), steps (array of strings), notes. The title should be the original title plus a short note like "(no rice)".`, 3000);
+      const p = person;
+      const t = await ask(`${householdSummary()}\n\n${recipeText}\n\nRewrite this recipe so ${p.name} can eat it: remove or replace ${avoidFor(p).join(", ")}, keeping the dish as close to the original as possible. Return ONLY a JSON object, no markdown, with fields title, description, servings, prepTime, cookTime, ingredients (array of strings), steps (array of strings), notes. The title should be the original title plus a short note like "(no rice)".`, 3000);
       const s = t.indexOf("{"), e = t.lastIndexOf("}");
       const j = JSON.parse(t.slice(s, e + 1));
-      const fresh = { ...recipe, ...j, id: uid(), photos: [], photo: null, rating: null, staple: false, favorite: false,
-        tags: [...new Set([...(recipe.tags || []), "adapted"])], source: recipe.source || "", key_ingredients: undefined };
-      onEditNew(fresh);
+      onEditNew({ ...recipe, ...j, id: uid(), photos: [], photo: null, rating: null, staple: false, favorite: false,
+        tags: [...new Set([...(recipe.tags || []), "adapted"])], source: recipe.source || "", key_ingredients: undefined });
     } catch (e) { setErr("Couldn't rewrite it: " + e.message); }
     setBusy("");
   }
   function saveNote() {
-    const existing = recipe.notes || "";
-    const lines = existing.split("\n").filter(l => !l.startsWith(`${person.name}'s plate:`));
-    onSaveRecipe({ ...recipe, notes: [...lines, note].filter(Boolean).join("\n") });
+    // Notes are stored as blocks separated by blank lines; replace an older block of the same kind.
+    const isSplit = note.startsWith("Split batch");
+    const prefix = isSplit ? "Split batch" : (note.split(":")[0] + ":");
+    const blocks = (recipe.notes || "").split(/\n\s*\n/).map(b => b.split("\n").filter(l => isSplit || !l.startsWith(prefix)).join("\n"))
+      .filter(b => b.trim() && !(isSplit && b.startsWith("Split batch")));
+    onSaveRecipe({ ...recipe, notes: [...blocks, note].join("\n\n") });
     onClose();
   }
-  if (!person) return null;
+  if (!people.length) return null;
+  const row = { width: "100%", marginBottom: 8, textAlign: "left" };
   return (
     <div className="modal-overlay" onClick={e => e.target === e.currentTarget && onClose()}>
       <div className="modal" style={{maxWidth:460}}>
         <div className="modal-title">Adapt for…</div>
+        <p style={{fontSize:13,color:"var(--ink-mid)",margin:"0 0 8px"}}>Pick everyone who needs their own version.</p>
         <div style={{display:"flex",flexWrap:"wrap",gap:6,marginBottom:12}}>
-          {people.map(p => <button key={p.id} className={`btn btn-sm ${p.id === who ? "btn-primary" : "btn-outline"}`} onClick={() => { setWho(p.id); setNote(""); }}>{p.name}</button>)}
+          {people.map(p => <button key={p.id} className={`btn btn-sm ${sel.includes(p.id) ? "btn-primary" : "btn-outline"}`} onClick={() => toggle(p.id)}>{sel.includes(p.id) ? "✓ " : ""}{p.name}</button>)}
         </div>
-        <p style={{fontSize:13,color:"var(--ink-mid)",marginTop:0}}>{person.name} won't eat: <strong>{avoid.join(", ") || "nothing listed"}</strong></p>
-        <button className="btn btn-outline" style={{width:"100%",marginBottom:8,textAlign:"left"}} disabled={!!busy} onClick={splitPlate}>
-          🍽 <strong>Split plate</strong> — keep the recipe, note how to make {person.name}'s plate {busy === "plate" && "…"}
-        </button>
-        <button className="btn btn-outline" style={{width:"100%",textAlign:"left"}} disabled={!!busy} onClick={rewrite}>
-          ✏️ <strong>Change it for everyone</strong> — save a new version without it {busy === "rewrite" && "…"}
-        </button>
+        {chosen.map(p => (
+          <div key={p.id} style={{marginBottom:10}}>
+            <div style={{display:"flex",alignItems:"center",gap:6,flexWrap:"wrap"}}>
+              <strong style={{fontSize:14,minWidth:52}}>{p.name}</strong>
+              {HEAT_LEVELS.map(([k, t]) => <button key={k} className={`btn btn-sm ${heat[p.id] === k ? "btn-primary" : "btn-ghost"}`} style={{padding:"2px 8px",fontSize:12}}
+                onClick={() => { setNote(""); setHeat(h => ({ ...h, [p.id]: h[p.id] === k ? "" : k })); }}>{t}</button>)}
+            </div>
+            {((p.wont_eat || []).length > 0 || p.plain) && <div style={{fontSize:12,color:"var(--ink-mid)",marginTop:2}}>
+              {[...(p.wont_eat || []).map(x => "no " + x), ...(p.plain ? ["keeps it plain"] : [])].join(" · ")}</div>}
+          </div>
+        ))}
+        {chosen.length > 0 && <p style={{fontSize:11,color:"var(--ink-mid)",margin:"0 0 10px"}}>Heat changes here are for this cook only. Set defaults in Our kitchen.</p>}
+        {!chosen.length && <p style={{fontSize:13,color:"var(--ink-mid)"}}>Pick at least one person.</p>}
+        {multi && <>
+          <button className="btn btn-outline" style={row} disabled={!!busy} onClick={splitNote}>
+            🍽 <strong>Split the batch</strong> — a quick plan for tonight {busy === "split" && "…"}
+          </button>
+          <button className="btn btn-outline" style={row} disabled={!!busy} onClick={splitVersion}>
+            📋 <strong>Save a split-batch version</strong> — steps for each person, ready for Cook Mode {busy === "splitv" && "…"}
+          </button>
+        </>}
+        {person && <>
+          <button className="btn btn-outline" style={row} disabled={!!busy} onClick={splitPlate}>
+            🍽 <strong>Split plate</strong> — keep the recipe, note how to make {person.name}'s plate {busy === "plate" && "…"}
+          </button>
+          <button className="btn btn-outline" style={row} disabled={!!busy} onClick={rewrite}>
+            ✏️ <strong>Change it for everyone</strong> — save a new version without it {busy === "rewrite" && "…"}
+          </button>
+        </>}
         {err && <p style={{color:"var(--rust)",fontSize:13}}>{err}</p>}
         {note && (
           <div style={{marginTop:12}}>
-            <textarea value={note} onChange={e => setNote(e.target.value)} rows={4} style={{width:"100%",boxSizing:"border-box",padding:8,fontSize:14,fontFamily:"inherit"}} />
+            <textarea value={note} onChange={e => setNote(e.target.value)} rows={multi ? 8 : 4} style={{width:"100%",boxSizing:"border-box",padding:8,fontSize:14,fontFamily:"inherit"}} />
             <button className="btn btn-primary btn-sm" style={{marginTop:6}} onClick={saveNote}>Save to recipe notes</button>
           </div>
         )}
