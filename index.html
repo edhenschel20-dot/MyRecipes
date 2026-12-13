@@ -2052,6 +2052,14 @@ function cmFormatNumber(n, kind) {
   const f = CM_FRACS.find(([v]) => Math.abs(rem - v) < 0.04);
   if (f) return whole > 0 ? whole + " " + f[1] : f[1];
   if (rem > 0.96) return String(whole + 1);
+  // Kitchen amounts: snap to the nearest eighth instead of showing "2.19" / "0.44"
+  if (n < 20) {
+    const eighths = Math.round(n * 8);
+    const w = Math.floor(eighths / 8), e = eighths % 8;
+    if (e === 0) return String(w);
+    const ff = CM_FRACS.find(([v]) => Math.abs(v - e / 8) < 1e-6);
+    if (ff) return w > 0 ? w + " " + ff[1] : ff[1];
+  }
   const r = Math.round(n * 100) / 100;
   return String(r);
 }
@@ -2385,6 +2393,34 @@ function splitStepTitle(text) {
   return { title: "", body: (text || "").trim() };
 }
 
+// Amount a step itself names for an ingredient ("melt 1 tbsp butter", "1/4 tsp paprika").
+// Used so divided ingredients show only this step's share. Returns null when the step names none.
+function cmStepQty(text, p) {
+  if (!text || !p || p.header || p.qty == null) return null;
+  const itemWords = cmWords(p.item).map(cmSingular).filter(w => !CM_STOP.has(w) && w.length > 2);
+  if (!itemWords.length) return null;
+  const re = new RegExp("(^|[\\s(])(" + CM_NUM + ")(?:\\s*(?:-|–|to)\\s*(" + CM_NUM + "))?\\s+([A-Za-z.]+)", "g");
+  let m;
+  while ((m = re.exec(text))) {
+    const unit = cmLookupUnit(m[4].replace(/\.$/, ""));
+    const rest = text.slice(m.index + m[0].length);
+    if (/^\s*(at a time|apiece|each\b|per\b|for every)/i.test(rest)) continue;
+    // the words this amount describes: up to the next comma / "and" / "or", at most 4 words
+    const span = [];
+    for (const w of cmTokens(unit ? rest : m[4] + " " + rest)) {
+      if (w === "|" || w === "and" || w === "or" || span.length >= 4) break;
+      span.push(cmSingular(w));
+    }
+    if (unit ? !span.some(w => itemWords.includes(w)) : !itemWords.includes(span[0])) continue;
+    if (unit) {
+      if (p.unitKind && p.unitKind !== unit.kind && p.unitKind !== "other") continue;
+      return { qty: cmNumValue(m[2]), qtyMax: m[3] ? cmNumValue(m[3]) : null, unit: unit.key, unitKind: unit.kind };
+    }
+    if (p.unit == null || p.unitKind === "count") return { qty: cmNumValue(m[2]), qtyMax: m[3] ? cmNumValue(m[3]) : null, unit: p.unit, unitKind: p.unitKind };
+  }
+  return null;
+}
+
 // ── Building cook-mode step lists ────────────────────────────────────────
 function buildCookSteps(recipe, scale) {
   const s = scale && scale > 0 ? scale : 1;
@@ -2399,7 +2435,17 @@ function buildCookSteps(recipe, scale) {
     return {
       num: i + 1, total: rawSteps.length, recipe: recipe.title || "", recipeId: recipe.id, photo: recipe.photo || null,
       rawText: text, text: st.text, title, body, scaledInText: st.scaledCount, unscaledQtyInText: st.unscaledQtyCount,
-      needs: matched.map(m => ({ ...scaled[m.idx], idx: m.idx, strength: m.strength })),
+      needs: matched.map(m => {
+        const base = { ...scaled[m.idx], idx: m.idx, strength: m.strength };
+        // Divided ingredients: when the step names its own amount ("1 tsp paprika"), show that, scaled
+        const part = cmStepQty(text, ings[m.idx]);
+        if (!part) return base;
+        const p = ings[m.idx];
+        const same = p.unit === part.unit && Math.abs((p.qty || 0) - part.qty) < 1e-6 && (p.qtyMax == null) === (part.qtyMax == null);
+        if (same) return base;
+        const sp = scaleIng({ ...p, qty: part.qty, qtyMax: part.qtyMax, unit: part.unit, unitKind: part.unitKind }, s);
+        return { ...base, amount: sp.amount, prep: base.amount ? "of " + base.amount + " total" : base.prep };
+      }),
       timers: detectTimers(text), duration: stepDuration(text),
     };
   });
