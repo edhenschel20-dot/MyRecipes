@@ -1709,6 +1709,7 @@ function RecipeDetail({recipe,onBack,onEdit,onDelete,onCook,onLightbox,onSetRati
       </div>
       <MealConflicts recipe={safe} />
       <FeedbackLine recipeId={safe.id} />
+      <PlateHint recipe={safe} servings={servings} />
       {picking&&<VersionPicker recipe={safe} onClose={()=>setPicking(false)} onCook={sel=>{setPicking(false); onCook(applyVersions(safe, sel), scale);}} />}
       {adapting&&<AdaptModal recipe={safe} onSaveRecipe={r=>onSaveRecipe&&onSaveRecipe(r)} onEditNew={r=>{setAdapting(false); onEdit(r);}} onClose={()=>setAdapting(false)} />}
       <div className="detail-panel">
@@ -2905,6 +2906,7 @@ function CookModeOverlay({ plan, isDinner, onClose, onMadeIt }) {
     return (
       <div className="cook-inner">
         {!isDinner && plan.recipe.photo && <img src={plan.recipe.photo} alt="" className="cook-photo-hero" />}
+        {!isDinner && <PlateHint recipe={plan.recipe} servings={plan.servings} dark />}
         <div className="cook-kicker"><b>Before you start</b><span>{isDinner ? "everything, all dishes" : "everything you need"}</span></div>
         {scaled && <div className="cook-scale-note">Scaled {isDinner ? "per dish" : scaleTxt + " to " + plan.servings + " servings"}. Amounts below are already adjusted; in the steps, <mark style={{ background: "none", color: "var(--saffron-light)", fontWeight: 700 }}>highlighted</mark> numbers are adjusted and every other number (times, temps, sizes) is as written.</div>}
         {isDinner && (
@@ -8425,6 +8427,52 @@ function FeedbackLine({ recipeId }) {
   return <div style={{fontSize:13,color:"var(--ink-mid)",padding:"2px 4px 6px"}}>Last time: {fb.map(f => `${memberName(f.member_id)} ${emo(f.verdict)}`).join(" · ")}</div>;
 }
 
+
+
+// ── Plate size: how much of tonight's dish fits the rest of the day ────────
+function fmtServings(k) { const w = Math.floor(k), f = { 0.25: "¼", 0.5: "½", 0.75: "¾" }[Math.round((k - w) * 4) / 4]; return (w ? w + (f ? " " + f : "") : (f || "0")); }
+function platePlan(recipe, override) {
+  const who = loadFoodLogPrefs().devicePerson;
+  if (!who || !recipe || !(recipe.calories > 0)) return null;
+  const goal = calorieGoalFor(who);
+  if (!goal) return null;
+  const today = todayKey();
+  const logged = loadFoodLog().filter(e => e.person === who && e.date === today && e.weight == null && !(e.name || "").startsWith("⚖️") && !(e.source || "").endsWith(":" + recipe.id))
+    .reduce((a, e) => a + (e.calories || 0), 0);
+  const left = goal - logged;
+  const h = new Date().getHours() + new Date().getMinutes() / 60;
+  // Dinner can use what's left; earlier meals leave room for the rest of the day.
+  // One meal never gets more than ~45% of the day, even with room left.
+  const budget = Math.min(goal * 0.45, h >= 15 ? left : h >= 10.5 ? left * 0.5 : left * 0.3);
+  let k = override || Math.floor(budget / recipe.calories * 4) / 4;
+  k = Math.max(0.25, Math.min(3, k));
+  if (!override) k = Math.max(0.5, Math.min(2, k));
+  return { who, goal, left, k, cal: Math.round(recipe.calories * k) };
+}
+function PlateHint({ recipe, servings, dark }) {
+  const [k, setK] = useState(null);
+  const pp = platePlan(recipe, k);
+  useEffect(() => { if (pp) savePortion(pp.who, recipe.id, pp.k); }, [pp && pp.k, recipe && recipe.id]);
+  if (!pp) return null;
+  const n = servings && pp.k > 0 ? Math.round(servings / pp.k) : 0;
+  const frac = n >= 2 ? ` · about 1/${n} of what you're making` : "";
+  const box = dark
+    ? { background: "rgba(122,154,106,0.15)", border: "1px solid rgba(122,154,106,0.6)", borderRadius: 10, padding: "10px 12px", margin: "0 0 14px" }
+    : { background: "#eef4ea", border: "1px solid #b0d4aa", borderRadius: 6, padding: "8px 12px", margin: "4px 4px 10px" };
+  const btn = { background: "none", border: "1px solid currentColor", color: "inherit", borderRadius: "50%", width: 28, height: 28, cursor: "pointer", fontSize: 16, lineHeight: "24px" };
+  return (
+    <div style={box}>
+      <div style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap"}}>
+        <div style={{flex:1,minWidth:180}}>
+          <div style={{fontWeight:700,fontSize:dark ? 18 : 15}}>🎯 {pp.who}'s plate: {fmtServings(pp.k)} serving{pp.k === 1 ? "" : "s"} ≈ {pp.cal} cal</div>
+          <div style={{fontSize:12,opacity:0.8}}>{pp.left > 0 ? `${pp.left.toLocaleString()} cal left today${frac}` : `Already at your number today. A small plate keeps it close${frac}.`}</div>
+        </div>
+        <button style={btn} onClick={() => setK(Math.max(0.25, pp.k - 0.25))}>−</button>
+        <button style={btn} onClick={() => setK(pp.k + 0.25)}>+</button>
+      </div>
+    </div>
+  );
+}
 
 // ── Food Helper: what to eat, sides, change it up, lighter versions, ask ───
 // One AI call per question, fed everything the app knows: who eats what
