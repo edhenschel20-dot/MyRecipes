@@ -1432,7 +1432,7 @@ function RecipeBook() {
         </header>
         <FeedbackCard recipes={recipes} />
         <nav className="nav-tabs">
-          {[["library","📚 Library"],["discover","✨ AI Discovery"],["tonight","🍳 Cook Tonight"],["saleweek","🏷️ Sale Week"],["dinner","🍽 Dinner Planner"],["pantry","🥫 Pantry"],["calendar","📅 Calendar"],["foodlog","📋 Food Log"],["household","👪 Our Kitchen"]].map(([id,label])=>(
+          {[["library","📚 Library"],["helper","🤖 Food Helper"],["discover","✨ AI Discovery"],["tonight","🍳 Cook Tonight"],["saleweek","🏷️ Sale Week"],["dinner","🍽 Dinner Planner"],["pantry","🥫 Pantry"],["calendar","📅 Calendar"],["foodlog","📋 Food Log"],["household","👪 Our Kitchen"]].map(([id,label])=>(
             <button key={id} className={`nav-tab${tab===id?" active":""}`} onClick={()=>setTab(id)}>{label}</button>
           ))}
         </nav>
@@ -1457,6 +1457,7 @@ function RecipeBook() {
         {tab==="pantry" && <PantryTab recipes={recipes} version={pantryVersion} />}
         {tab==="calendar" && <CalendarTab recipes={recipes} version={calVersion} onQuickAddRecipe={upsertRecipe} onStartMealCook={startMealCook} />}
         {tab==="foodlog" && <FoodLogTab recipes={recipes} />}
+        {tab==="helper" && <HelperTab recipes={recipes} onOpen={r=>{setSelectedRecipe(r); setTab("library");}} onNewRecipe={r=>{setEditRecipe(r);}} onPlanned={()=>setCalVersion(v=>v+1)} />}
         {tab==="household" && <HouseholdTab />}
       </div>
       {showAddMenu && (
@@ -8424,6 +8425,196 @@ function FeedbackLine({ recipeId }) {
   return <div style={{fontSize:13,color:"var(--ink-mid)",padding:"2px 4px 6px"}}>Last time: {fb.map(f => `${memberName(f.member_id)} ${emo(f.verdict)}`).join(" · ")}</div>;
 }
 
+
+// ── Food Helper: what to eat, sides, change it up, lighter versions, ask ───
+// One AI call per question, fed everything the app knows: who eats what
+// (household), how meals actually went (meal_feedback), what was eaten lately
+// (calendar), the library (ratings, staples), the pantry, this week's deals and
+// anyone's calorie target.
+function lastMadeMap() {
+  const out = {};
+  for (const [date, slots] of Object.entries(loadCalendar() || {})) {
+    Object.values(slots || {}).forEach(v => (Array.isArray(v) ? v : [v]).forEach(e => {
+      const id = typeof e === "string" ? e : e && e.id;
+      if (id && !(e && e.leftover) && (!out[id] || out[id] < date)) out[id] = date;
+    }));
+  }
+  return out;
+}
+function recipeCatalog(recipes) {
+  const last = lastMadeMap();
+  return recipes.filter(r => r && !r.isAteOut && !(r.tags || []).includes("quick-add")).map(r => {
+    let role = ""; try { role = recipeRole(r); } catch (e) {}
+    if (role === "stub" || role === "component" || role === "drink") return null;
+    const bits = [r.id, r.title, role || "?", (r.calories != null ? r.calories + " cal/serving" : "cal ?")];
+    if (recipeRating(r)) bits.push("rated " + recipeRating(r) + "/5");
+    if (isStapleRecipe(r)) bits.push("staple");
+    if (recipeVersions(r).length) bits.push("has versions " + recipeVersions(r).join("/"));
+    if (last[r.id]) bits.push("last made " + last[r.id]);
+    return bits.join(" | ");
+  }).filter(Boolean).slice(0, 450).join("\n");
+}
+function recentMeals(recipes, days) {
+  const from = addDays(todayKey(), -(days || 21));
+  const lines = [];
+  Object.entries(loadCalendar() || {}).filter(([d]) => d >= from && d <= todayKey()).sort().forEach(([d, slots]) => {
+    Object.entries(slots || {}).forEach(([slot, v]) => (Array.isArray(v) ? v : [v]).forEach(e => {
+      const id = typeof e === "string" ? e : e && e.id; const r = recipes.find(x => x.id === id);
+      if (r) lines.push(`${d} ${slot}: ${r.title}${e && e.leftover ? " (leftovers)" : ""}`);
+    }));
+  });
+  return lines.join("\n");
+}
+function dietContext() {
+  const ppl = householdPeople().filter(p => p.calorie_goal);
+  return ppl.map(p => `${p.name} is losing weight on a ${p.calorie_goal} cal/day target. He is a picky eater: never push salads, "health food" or foods he doesn't already like. What works for ${p.name} is the same foods he loves, in a smaller portion, or cooked a lighter way (air fryer instead of deep fryer, leaner cut, less cheese or sauce, a lighter side). For every pick, give one short tip for ${p.name}'s plate.`).join("\n");
+}
+async function helperContext(recipes) {
+  let deals = "";
+  try {
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/watch_deals?select=name,store&rank=lt.9&order=rank.asc&limit=40`, { headers: sbHeaders() });
+    if (res.ok) deals = (await res.json()).map(d => `${d.name} (${d.store})`).join("; ");
+  } catch (e) {}
+  if (!MEAL_FEEDBACK.length) await fetchFeedback();
+  let pantry = "";
+  try { pantry = (loadPantry() || []).filter(i => i.status !== "out").map(i => i.name).slice(0, 150).join(", "); } catch (e) {}
+  const day = new Date();
+  return [
+    `Today is ${day.toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric", year: "numeric" })} (${todayKey()}).`,
+    householdSummary(),
+    feedbackSummary(recipes),
+    dietContext(),
+    `Eaten in the last 3 weeks:\n${recentMeals(recipes, 21) || "(nothing on the calendar)"}`,
+    pantry ? `In the pantry: ${pantry}` : "",
+    deals ? `On sale this week: ${deals}` : "",
+    `Our recipe library (id | title | role | calories | rating | staple | versions | last made):\n${recipeCatalog(recipes)}`,
+  ].filter(Boolean).join("\n\n");
+}
+const HELPER_MODES = {
+  tonight: { label: "🍽 What's for dinner tonight?", ask: () => "Suggest 3 dinners for tonight. Mix: something we love, something we haven't had in a while, and at most one brand-new idea." },
+  week: { label: "📅 Plan this week", ask: () => `Plan dinners for the next 7 days starting ${todayKey()}, one per day, each with a "date". Mostly from our library; include staples, a couple we haven't made in a while, and at most 2 new ideas. No protein or cuisine two nights in a row. Keep weeknights quick (under 45 minutes active) and save bigger cooks (smoker, fryer) for Friday-Sunday. Use leftovers where it makes sense.` },
+  lighter: { label: "🥗 Lighter versions of our favorites", ask: () => "Pick 4 of our highest-rated or most-made dinners and give a lighter way to make each that keeps what we love about it (cooking method, leaner cut, smaller portion with a filling side). These are new recipes (recipeId null) based on the originals; name the original in why." },
+  change: { label: "🔀 Change up a staple", needsRecipe: true, ask: r => `Give 3 twists on "${r.title}" (id ${r.id}) that keep what our family likes about it but make it feel new: a different sauce, cooking method or format. These are new recipes (recipeId null).` },
+  sides: { label: "🥔 Sides for a dish", needsRecipe: true, ask: r => `Suggest 4 sides to go with "${r.title}" (id ${r.id}). Each pick is a side (put it in title, with sides empty). Prefer side recipes from our library; at least one has to work for anyone who keeps it plain. Note which side is lightest.` },
+};
+function HelperTab({ recipes, onOpen, onNewRecipe, onPlanned }) {
+  const [mode, setMode] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const [out, setOut] = useState(null);
+  const [ask, setAsk] = useState("");
+  const [pickFor, setPickFor] = useState(null); // mode waiting on a recipe
+  const [search, setSearch] = useState("");
+  const [making, setMaking] = useState("");
+  const [note, setNote] = useState("");
+  const byId = id => recipes.find(r => r.id === id);
+  async function run(question, kind) {
+    setBusy(true); setErr(""); setOut(null); setNote("");
+    try {
+      const ctx = await helperContext(recipes);
+      const t = await aiAsk(`You are our family's food helper. Use what you know about us below.\n\n${ctx}\n\n`
+        + `Question: ${question}\n\n`
+        + `Rules: prefer recipes from our library and use their exact id as recipeId. A brand-new idea has recipeId null. Never suggest anything that centers on a food someone won't eat; if one person needs a version (plain, no heat), say how in "everyone". Don't repeat anything eaten in the last 7 days unless asked. Lean on what's in the pantry and on sale when it fits. Sides: prefer side recipes from our library (with their id), otherwise simple sides we'd actually eat.\n`
+        + `Return ONLY JSON: {"intro":"one short sentence","picks":[{"recipeId":"id or null","title":"","date":"YYYY-MM-DD or empty","why":"one sentence","everyone":"how it works for each person, one short sentence","lighter":"one short tip for the dieter's plate, or empty","sides":[{"recipeId":"id or null","title":""}]}]}`, 4000);
+      const j = aiJson(t);
+      (j.picks || []).forEach(p => {
+        if (p.recipeId && !byId(p.recipeId)) p.recipeId = null;
+        (p.sides || []).forEach(sd => { if (sd.recipeId && !byId(sd.recipeId)) sd.recipeId = null; });
+      });
+      setOut({ ...j, kind });
+    } catch (e) { setErr("The helper couldn't answer: " + e.message); }
+    setBusy(false);
+  }
+  function go(m, r) { setMode(m); setPickFor(null); setSearch(""); run(HELPER_MODES[m].ask(r), m); }
+  async function plan(entries) {
+    try { const n = await addDinnersToCalendar(entries); setNote(n ? `Added ${n} to the calendar.` : "Already on the calendar."); onPlanned && onPlanned(); }
+    catch (e) { setNote("Couldn't add to the calendar: " + e.message); }
+  }
+  async function makeRecipe(p) {
+    setMaking(p.title); setErr("");
+    try {
+      const t = await aiAsk(`${householdSummary()}\n${dietContext()}\n\nWrite a complete recipe for "${p.title}". Context: ${p.why || ""} ${p.lighter || ""}\n`
+        + `Use our equipment where it fits. Return ONLY JSON in this exact shape: {"title":"","description":"one line","cuisine":"American","categories":["Dinner"],"servings":4,"prepTime":15,"cookTime":30,"tags":[],"diets":[],"calories":0,"protein":0,"carbs":0,"fat":0,"fiber":0,"sugar":0,"sodium":0,"ingredients":["amount unit item, prep"],"steps":["..."],"notes":""}. Calories etc. are per serving.`, 3000);
+      const j = aiJson(t);
+      onNewRecipe({ ...j, title: j.title || p.title, id: uid(), tags: [...new Set([...(j.tags || []), "ai-helper"])], photos: [], photo: null });
+    } catch (e) { setErr("Couldn't write that recipe: " + e.message); }
+    setMaking("");
+  }
+  const dieters = householdPeople().filter(x => x.calorie_goal);
+  const plateLine = r => {
+    if (!r || r.calories == null || !dieters.length) return "";
+    return dieters.map(d => { const k = loadPortion(d.name, r.id) || 1; return `${d.name}: ${k} serving${k === 1 ? "" : "s"} ≈ ${Math.round(r.calories * k)} cal`; }).join(" · ");
+  };
+  const matches = search.trim() ? recipes.filter(r => (r.title || "").toLowerCase().includes(search.trim().toLowerCase())).slice(0, 8) : [];
+  const card = { background: "var(--cream)", border: "1px solid var(--parchment-dark)", borderRadius: 8, padding: 12, marginBottom: 10 };
+  return (
+    <div style={{maxWidth:640,margin:"0 auto"}}>
+      <div style={{fontFamily:"'Playfair Display',serif",fontSize:24,fontWeight:700,marginBottom:4}}>🤖 Food Helper</div>
+      <p style={{fontSize:14,color:"var(--ink-mid)",marginTop:0,lineHeight:1.5}}>Knows who likes what, how meals went, what we've had lately, what's in the pantry and on sale{dieters.length ? `, and ${dieters.map(d => d.name).join(" and ")}'s calorie target` : ""}.</p>
+      <div style={{display:"flex",flexDirection:"column",gap:6,marginBottom:12}}>
+        {Object.entries(HELPER_MODES).map(([k, m]) => (
+          <button key={k} className={`btn ${mode === k || pickFor === k ? "btn-primary" : "btn-outline"}`} style={{textAlign:"left",textTransform:"none",letterSpacing:0}} disabled={busy}
+            onClick={() => m.needsRecipe ? (setPickFor(k), setMode(k), setOut(null)) : go(k)}>{m.label}</button>
+        ))}
+      </div>
+      {pickFor && (
+        <div style={card}>
+          <div style={{fontSize:13,fontWeight:700,marginBottom:6}}>{pickFor === "sides" ? "Sides for which dish?" : "Which dish?"}</div>
+          <input className="search-input" style={{width:"100%"}} placeholder="Search your recipes…" value={search} onChange={e => setSearch(e.target.value)} autoFocus />
+          {!search.trim() && <div style={{display:"flex",flexWrap:"wrap",gap:4,marginTop:8}}>
+            {recipes.filter(r => isStapleRecipe(r) || (recipeRating(r) || 0) >= 4).slice(0, 10).map(r => <button key={r.id} className="btn btn-outline btn-sm" style={{textTransform:"none",letterSpacing:0,fontWeight:400}} onClick={() => go(pickFor, r)}>{r.title}</button>)}
+          </div>}
+          {matches.map(r => <div key={r.id} onClick={() => go(pickFor, r)} style={{padding:"8px 10px",cursor:"pointer",borderBottom:"1px dashed var(--parchment-dark)",fontSize:14}}>{r.title}</div>)}
+        </div>
+      )}
+      <div style={{display:"flex",gap:6,marginBottom:12}}>
+        <input className="search-input" style={{flex:1}} placeholder='Ask anything: "chicken, under 30 minutes, Chris will eat it"' value={ask}
+          onChange={e => setAsk(e.target.value)} onKeyDown={e => { if (e.key === "Enter" && ask.trim()) { setMode("ask"); run(ask.trim(), "ask"); } }} />
+        <button className="btn btn-primary btn-sm" disabled={busy || !ask.trim()} onClick={() => { setMode("ask"); run(ask.trim(), "ask"); }}>Ask</button>
+      </div>
+      {busy && <div style={{textAlign:"center",padding:24,color:"var(--ink-mid)"}}>Thinking it over…</div>}
+      {err && <p style={{color:"var(--rust)",fontSize:13}}>{err}</p>}
+      {note && <p style={{color:"var(--sage)",fontSize:13,fontWeight:700}}>{note}</p>}
+      {out && <>
+        {out.intro && <p style={{fontSize:14,fontStyle:"italic",color:"var(--ink-mid)"}}>{out.intro}</p>}
+        {out.kind === "week" && (out.picks || []).some(p => p.recipeId) && (
+          <button className="btn btn-primary btn-sm" style={{marginBottom:10}} onClick={() => plan((out.picks || []).filter(p => p.recipeId).map(p => ({ date: p.date || todayKey(), recipe_id: p.recipeId, servings: (byId(p.recipeId) || {}).servings || 4 })))}>📅 Add the whole week</button>
+        )}
+        {(out.picks || []).map((p, i) => {
+          const r = p.recipeId ? byId(p.recipeId) : null;
+          const date = p.date && /^\d{4}-\d{2}-\d{2}$/.test(p.date) ? p.date : todayKey();
+          const dayName = date === todayKey() ? "tonight" : new Date(date + "T12:00:00").toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
+          return (
+            <div key={i} style={card}>
+              {p.date && out.kind === "week" && <div style={{fontSize:11,fontWeight:700,textTransform:"uppercase",letterSpacing:1,color:"var(--saffron)"}}>{dayName}</div>}
+              <div style={{fontWeight:700,fontSize:16,cursor:r ? "pointer" : "default"}} onClick={() => r && onOpen(r)}>{p.title || (r && r.title)}{!r && <span style={{fontSize:11,fontWeight:700,background:"var(--saffron)",color:"white",borderRadius:10,padding:"1px 8px",marginLeft:6,verticalAlign:"middle"}}>new idea</span>}</div>
+              {p.why && <div style={{fontSize:13,marginTop:4}}>{p.why}</div>}
+              {p.everyone && <div style={{fontSize:13,color:"var(--ink-mid)",marginTop:4}}>👪 {p.everyone}</div>}
+              {p.lighter && <div style={{fontSize:13,color:"var(--sage)",marginTop:4}}>🎯 {p.lighter}</div>}
+              {r && plateLine(r) && <div style={{fontSize:12,color:"var(--ink-light)",marginTop:2}}>{plateLine(r)}</div>}
+              {(p.sides || []).length > 0 && <div style={{display:"flex",flexWrap:"wrap",gap:4,marginTop:8,alignItems:"center"}}>
+                <span style={{fontSize:12,color:"var(--ink-light)"}}>Sides:</span>
+                {p.sides.map((sd, j) => { const sr = sd.recipeId ? byId(sd.recipeId) : null; return (
+                  <span key={j} style={{display:"inline-flex",alignItems:"center",gap:2,fontSize:12,background:"var(--parchment-dark)",borderRadius:12,padding:"2px 4px 2px 10px"}}>
+                    <span style={{cursor:sr ? "pointer" : "default",textDecoration:sr ? "underline" : "none"}} onClick={() => sr && onOpen(sr)}>{sd.title || (sr && sr.title)}</span>
+                    {sr && <button className="btn btn-ghost btn-sm" style={{padding:"0 6px",fontSize:12}} title={`Add to ${dayName}`} onClick={() => plan([{ date, recipe_id: sr.id, servings: sr.servings || 4 }])}>＋</button>}
+                    {!sr && <span style={{width:6}} />}
+                  </span>); })}
+              </div>}
+              <div style={{display:"flex",gap:6,marginTop:10,flexWrap:"wrap"}}>
+                {r && <button className="btn btn-primary btn-sm" onClick={() => plan([{ date, recipe_id: r.id, servings: r.servings || 4 }])}>📅 Add {dayName}</button>}
+                {r && <button className="btn btn-outline btn-sm" onClick={() => onOpen(r)}>Open</button>}
+                {!r && <button className="btn btn-outline btn-sm" disabled={!!making} onClick={() => makeRecipe(p)}>{making === p.title ? "Writing it…" : "✍️ Make it a recipe"}</button>}
+              </div>
+            </div>
+          );
+        })}
+        {mode && mode !== "ask" && !HELPER_MODES[mode].needsRecipe && <button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => go(mode)}>↻ Different ideas</button>}
+      </>}
+    </div>
+  );
+}
+
 // Heat levels a person can have; used by Adapt and the AI prompts.
 const HEAT_LEVELS = [["none", "No heat"], ["mild", "Mild"], ["medium", "Medium"], ["hot", "Hot"]];
 
@@ -9004,6 +9195,7 @@ async function aiAsk(prompt, max) {
   });
   const w = await res.json();
   if (w.error) throw new Error(w.error);
+  if (w.ok === false || !w.data || !w.data.content) throw new Error((w.data && w.data.error && w.data.error.message) || "the AI service didn't answer");
   return (w.data.content || []).map(b => b.text || "").join("").trim();
 }
 // First JSON object/array in a reply.
