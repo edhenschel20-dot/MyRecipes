@@ -1430,6 +1430,7 @@ function RecipeBook() {
             <button className="btn btn-primary" onClick={()=>setShowAddMenu(true)}>+ Add Recipe</button>
           </div>
         </header>
+        <FeedbackCard recipes={recipes} />
         <nav className="nav-tabs">
           {[["library","📚 Library"],["discover","✨ AI Discovery"],["tonight","🍳 Cook Tonight"],["saleweek","🏷️ Sale Week"],["dinner","🍽 Dinner Planner"],["pantry","🥫 Pantry"],["calendar","📅 Calendar"],["foodlog","📋 Food Log"],["household","👪 Our Kitchen"]].map(([id,label])=>(
             <button key={id} className={`nav-tab${tab===id?" active":""}`} onClick={()=>setTab(id)}>{label}</button>
@@ -1706,6 +1707,7 @@ function RecipeDetail({recipe,onBack,onEdit,onDelete,onCook,onLightbox,onSetRati
         {householdPeople().length>0&&<button className="btn btn-ghost rate-chip" title="Make it work for someone who won't eat part of it" onClick={()=>setAdapting(true)}>🔁 Adapt for…</button>}
       </div>
       <MealConflicts recipe={safe} />
+      <FeedbackLine recipeId={safe.id} />
       {picking&&<VersionPicker recipe={safe} onClose={()=>setPicking(false)} onCook={sel=>{setPicking(false); onCook(applyVersions(safe, sel), scale);}} />}
       {adapting&&<AdaptModal recipe={safe} onSaveRecipe={r=>onSaveRecipe&&onSaveRecipe(r)} onEditNew={r=>{setAdapting(false); onEdit(r);}} onClose={()=>setAdapting(false)} />}
       <div className="detail-panel">
@@ -8326,6 +8328,100 @@ function VersionPicker({ recipe, onCook, onClose }) {
       </div>
     </div>
   );
+}
+
+
+// ── How did everyone like it? ───────────────────────────────────────────────
+// After a planned meal, one card asks each person: loved / fine / no / ate it
+// plain. Rows live in meal_feedback and feed every AI suggestion.
+const FEEDBACK_VERDICTS = [["loved", "😋", "Loved it"], ["ok", "👍", "Fine"], ["no", "👎", "No"], ["plain", "🍽", "Ate it plain"]];
+let MEAL_FEEDBACK = [];
+async function fetchFeedback() {
+  try { const rows = await sbGet("meal_feedback"); MEAL_FEEDBACK = rows.filter(r => r.verdict !== "skipped"); } catch (e) { console.warn("feedback load failed", e); }
+  return MEAL_FEEDBACK;
+}
+function feedbackFor(recipeId) {
+  // newest verdict per person for this recipe
+  const by = new Map();
+  MEAL_FEEDBACK.filter(f => f.recipe_id === recipeId).sort((a, b) => (a.date || "").localeCompare(b.date || "")).forEach(f => by.set(f.member_id, f));
+  return [...by.values()];
+}
+// Plain-text taste history for AI prompts.
+function feedbackSummary(recipes) {
+  if (!MEAL_FEEDBACK.length) return "";
+  const title = id => { const r = recipes.find(x => x.id === id); return r ? r.title : null; };
+  const lines = householdPeople().map(p => {
+    const mine = MEAL_FEEDBACK.filter(f => f.member_id === p.id);
+    const pick = v => [...new Set(mine.filter(f => f.verdict === v).map(f => title(f.recipe_id)).filter(Boolean))].slice(0, 15);
+    const parts = [];
+    if (pick("loved").length) parts.push("loved " + pick("loved").join("; "));
+    if (pick("ok").length) parts.push("was fine with " + pick("ok").join("; "));
+    if (pick("plain").length) parts.push("ate plain " + pick("plain").join("; "));
+    if (pick("no").length) parts.push("didn't like " + pick("no").join("; "));
+    return parts.length ? `- ${p.name}: ${parts.join(" | ")}` : "";
+  }).filter(Boolean);
+  return lines.length ? "How meals actually went:\n" + lines.join("\n") : "";
+}
+const FEEDBACK_DISMISS_KEY = "recipebook_feedback_dismissed_v1";
+function FeedbackCard({ recipes }) {
+  const [rows, setRows] = useState(MEAL_FEEDBACK);
+  const [picks, setPicks] = useState({});
+  const [dismissed, setDismissed] = useState(() => { try { return JSON.parse(localStorage.getItem(FEEDBACK_DISMISS_KEY) || "[]"); } catch { return []; } });
+  const [saving, setSaving] = useState(false);
+  const [ready, setReady] = useState(false);
+  useEffect(() => { fetchFeedback().then(r => { setRows(r.slice()); setReady(true); }); }, []);
+  if (!ready) return null;
+  const now = new Date();
+  const today = todayKey(), yest = addDays(today, -1);
+  const late = now.getHours() >= 19;
+  const cands = [];
+  [[yest, ["breakfast", "lunch", "dinner"]], [today, late ? ["breakfast", "lunch", "dinner"] : now.getHours() >= 14 ? ["breakfast", "lunch"] : []]].forEach(([d, slots]) => {
+    calendarMealsOn(d, recipes).filter(m => slots.includes(m.slot) && !m.entry.leftover).forEach(m => cands.push({ ...m, date: d }));
+  });
+  const key = m => `${m.date}|${m.slot}|${m.recipe.id}`;
+  const open = cands.filter(m => !dismissed.includes(key(m)) && !rows.some(f => f.date === m.date && f.recipe_id === m.recipe.id)).reverse();
+  if (!open.length) return null;
+  const m = open[0];
+  const people = householdPeople().filter(p => !m.entry.forMember || p.id === m.entry.forMember);
+  function dismiss() { const d = [...dismissed, key(m)].slice(-60); setDismissed(d); setPicks({}); try { localStorage.setItem(FEEDBACK_DISMISS_KEY, JSON.stringify(d)); } catch {} }
+  async function save() {
+    const out = Object.entries(picks).filter(([, v]) => v).map(([pid, v]) => ({ id: `fb-${m.date}-${m.slot}-${m.recipe.id}-${pid}`, date: m.date, slot: m.slot, recipe_id: m.recipe.id, member_id: pid, verdict: v }));
+    if (!out.length) return dismiss();
+    setSaving(true);
+    try { await sbUpsert("meal_feedback", out); MEAL_FEEDBACK = [...MEAL_FEEDBACK.filter(f => !out.some(o => o.id === f.id)), ...out]; setRows(MEAL_FEEDBACK.slice()); setPicks({}); }
+    catch (e) { alert("Couldn't save: " + e.message); }
+    setSaving(false);
+  }
+  const when = m.date === today ? (m.slot === "dinner" ? "tonight" : "today") : (m.slot === "dinner" ? "last night" : "yesterday");
+  return (
+    <div style={{background:"var(--cream)",border:"2px solid var(--saffron)",borderRadius:8,padding:12,margin:"10px 0"}}>
+      <div style={{fontWeight:700,fontSize:15,marginBottom:2}}>How was the {m.recipe.title}?</div>
+      <div style={{fontSize:12,color:"var(--ink-light)",marginBottom:8}}>{when} · tap for anyone who ate</div>
+      {people.map(p => (
+        <div key={p.id} style={{display:"flex",alignItems:"center",gap:4,flexWrap:"wrap",marginBottom:4}}>
+          <strong style={{fontSize:13,minWidth:48}}>{p.name}</strong>
+          {FEEDBACK_VERDICTS.map(([v, emo, label]) => (
+            <button key={v} title={label} className={`btn btn-sm ${picks[p.id] === v ? "btn-primary" : "btn-ghost"}`} style={{padding:"4px 8px",fontSize:17,lineHeight:1}}
+              onClick={() => setPicks(x => ({ ...x, [p.id]: x[p.id] === v ? null : v }))}>{emo}</button>
+          ))}
+        </div>
+      ))}
+      <div style={{display:"flex",gap:8,marginTop:8}}>
+        <button className="btn btn-primary btn-sm" disabled={saving} onClick={save}>{saving ? "Saving…" : "Done"}</button>
+        <button className="btn btn-ghost btn-sm" onClick={dismiss}>Skip</button>
+        <span style={{fontSize:11,color:"var(--ink-light)",alignSelf:"center"}}>😋 loved · 👍 fine · 👎 no · 🍽 ate it plain</span>
+      </div>
+    </div>
+  );
+}
+// One line on a recipe page: how it went last time, per person.
+function FeedbackLine({ recipeId }) {
+  const [, setTick] = useState(0);
+  useEffect(() => { if (!MEAL_FEEDBACK.length) fetchFeedback().then(() => setTick(t => t + 1)); }, [recipeId]);
+  const fb = feedbackFor(recipeId);
+  if (!fb.length) return null;
+  const emo = v => (FEEDBACK_VERDICTS.find(x => x[0] === v) || [])[1] || "";
+  return <div style={{fontSize:13,color:"var(--ink-mid)",padding:"2px 4px 6px"}}>Last time: {fb.map(f => `${memberName(f.member_id)} ${emo(f.verdict)}`).join(" · ")}</div>;
 }
 
 // Heat levels a person can have; used by Adapt and the AI prompts.
