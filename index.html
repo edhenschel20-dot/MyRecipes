@@ -1345,6 +1345,16 @@ function RecipeBook() {
       await addToMealPlan(it.id, todayKey(), slot, servings, null, 0);
       added++;
     }
+    // "We made it" also puts it in this phone's food log, at that person's usual portion.
+    try {
+      const who = loadFoodLogPrefs().devicePerson;
+      if (who) for (const it of items || []) {
+        const r = recipes.find(x => x && it && x.id === it.id); if (!r) continue;
+        const day = loadCalendar()[todayKey()] || {};
+        const slotHere = Object.keys(day).find(k => (Array.isArray(day[k]) ? day[k] : [day[k]]).some(e => e && (e.id === r.id || e === r.id))) || slot;
+        await logMealPortion(who, r, todayKey(), slotHere, it.portion || loadPortion(who, r.id) || 1);
+      }
+    } catch (e) { console.warn("food log from made-it failed", e); }
     return added;
   }
 
@@ -7964,7 +7974,7 @@ async function hasWeightColumn() {
 }
 async function pushFoodLogEntry(e) {
   try {
-    const row = { id:e.id, person:e.person, date:e.date, time:e.time||"", name:e.name, calories:e.calories??null, carbs:e.carbs??null, protein:e.protein??null, fat:e.fat??null };
+    const row = { id:e.id, person:e.person, date:e.date, time:e.time||"", name:e.name, calories:e.calories??null, carbs:e.carbs??null, protein:e.protein??null, fat:e.fat??null, source:e.source||null };
     if (await hasWeightColumn()) row.weight = e.weight??null;
     await sbUpsert("food_log", [row]);
   } catch(err) { console.warn("food_log push failed:", err); }
@@ -8079,7 +8089,7 @@ async function fetchHousehold() {
 }
 async function saveHouseholdMember(m) {
   const row = { id: m.id, kind: m.kind || "person", name: m.name, sort: m.sort || 0, loves: m.loves || [], wont_eat: m.wont_eat || [],
-    trying: m.trying || [], plain: !!m.plain, heat: m.heat || null, notes: m.notes || "", updated_at: new Date().toISOString() };
+    trying: m.trying || [], plain: !!m.plain, heat: m.heat || null, calorie_goal: m.calorie_goal || null, notes: m.notes || "", updated_at: new Date().toISOString() };
   await sbUpsert("household_member", [row]);
   HOUSEHOLD = [...HOUSEHOLD.filter(x => x.id !== row.id), row].sort((a, b) => (a.sort || 0) - (b.sort || 0));
   try { localStorage.setItem(HOUSEHOLD_KEY, JSON.stringify(HOUSEHOLD)); } catch {}
@@ -8888,6 +8898,235 @@ function CalendarTab({ recipes: baseRecipes, version, onQuickAddRecipe, onStartM
 }
 
 
+
+// ── AI helper (shared) ──────────────────────────────────────────────────────
+async function aiAsk(prompt, max) {
+  const res = await fetch(`${SUPABASE_URL}/functions/v1/claude-sync`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "apikey": SUPABASE_KEY, "Authorization": `Bearer ${SUPABASE_KEY}`, "x-claude-secret": "henschel-claude-2026" },
+    body: JSON.stringify({ action: "ai", content: prompt, max_tokens: max || 1000 })
+  });
+  const w = await res.json();
+  if (w.error) throw new Error(w.error);
+  return (w.data.content || []).map(b => b.text || "").join("").trim();
+}
+// First JSON object/array in a reply.
+function aiJson(text) {
+  const t = String(text || "").replace(/```json|```/g, "");
+  const o = t.indexOf("{"), a = t.indexOf("[");
+  const start = a >= 0 && (o < 0 || a < o) ? a : o;
+  const end = start === a ? t.lastIndexOf("]") : t.lastIndexOf("}");
+  if (start < 0 || end < start) throw new Error("no JSON in the reply");
+  return JSON.parse(t.slice(start, end + 1));
+}
+
+// ── Diet: daily target, usuals, meals that log themselves ─────────────────
+function memberByName(name) {
+  const n = String(name || "").trim().toLowerCase();
+  return HOUSEHOLD.find(m => m.kind !== "household" && (m.name || "").toLowerCase() === n) || null;
+}
+// Daily calorie target: the household record (shared by every device) wins.
+function calorieGoalFor(name) {
+  const m = memberByName(name);
+  if (m && m.calorie_goal) return m.calorie_goal;
+  const p = loadFoodLogPrefs();
+  return (p.goals && p.goals[name] && p.goals[name].calorieGoal) || 0;
+}
+// Calories already logged (net of exercise) for a person on a day.
+function caloriesLoggedOn(name, date) {
+  return loadFoodLog().filter(e => e.person === name && e.date === date && e.weight == null && !(e.name || "").startsWith("⚖️"))
+    .reduce((a, e) => a + (e.calories || 0), 0);
+}
+// How much of a recipe someone usually eats, remembered per person+recipe (servings).
+const PORTION_KEY = "recipebook_portions_v1";
+function loadPortion(person, recipeId) { try { const all = JSON.parse(localStorage.getItem(PORTION_KEY) || "{}"); const v = all[person + "|" + recipeId]; return v > 0 ? v : null; } catch { return null; } }
+function savePortion(person, recipeId, v) { try { const all = JSON.parse(localStorage.getItem(PORTION_KEY) || "{}"); all[person + "|" + recipeId] = v; localStorage.setItem(PORTION_KEY, JSON.stringify(all)); } catch {} }
+function mealSource(date, slot, recipeId) { return `meal:${date}:${slot}:${recipeId}`; }
+// Log a home meal to someone's food log at their portion. Skips if already logged.
+async function logMealPortion(person, recipe, date, slot, portion) {
+  if (!person || !recipe || recipe.isAteOut) return null;
+  const source = mealSource(date, slot, recipe.id);
+  const log = loadFoodLog();
+  if (log.some(e => e.person === person && e.source === source)) return null;
+  const k = portion > 0 ? portion : 1;
+  const r = n => n != null ? Math.round(n * k) : null;
+  const entry = { id: "f" + Math.random().toString(36).slice(2, 10), person, date, time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+    name: recipe.title + (k !== 1 ? ` (${k} serving${k === 1 ? "" : "s"})` : ""), calories: r(recipe.calories), carbs: r(recipe.carbs), protein: r(recipe.protein), fat: r(recipe.fat), source };
+  saveFoodLog([...log, entry]);
+  await pushFoodLogEntry(entry);
+  return entry;
+}
+// Calendar meals for a day: [{slot, recipe, entry}] (no "ate out" placeholders).
+function calendarMealsOn(date, recipes) {
+  const day = loadCalendar()[date] || {};
+  const out = [];
+  for (const slot of ["breakfast", "lunch", "dinner", "snack"]) {
+    const v = day[slot]; if (!v) continue;
+    (Array.isArray(v) ? v : [v]).forEach(e => {
+      const id = typeof e === "string" ? e : e && e.id;
+      const r = recipes.find(x => x.id === id);
+      if (r && !r.isAteOut) out.push({ slot, recipe: r, entry: typeof e === "object" ? e : { id } });
+    });
+  }
+  return out;
+}
+
+// Usual orders: one tap logs the size you order now.
+async function fetchUsuals(person) {
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/food_usual?person=eq.${encodeURIComponent(person)}&select=*&order=sort.asc`, { headers: sbHeaders() });
+  if (!res.ok) throw new Error("couldn't load usuals (" + res.status + ")");
+  return res.json();
+}
+async function deleteUsual(id) { await fetch(`${SUPABASE_URL}/rest/v1/food_usual?id=eq.${encodeURIComponent(id)}`, { method: "DELETE", headers: sbHeaders() }); }
+
+function UsualsPanel({ person, entries, onLog }) {
+  const [usuals, setUsuals] = useState([]);
+  const [err, setErr] = useState("");
+  const [adding, setAdding] = useState(false);
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [offer, setOffer] = useState(null); // {usual, smaller}
+  const [editing, setEditing] = useState(false);
+  const [flash, setFlash] = useState("");
+  useEffect(() => { setUsuals([]); fetchUsuals(person).then(setUsuals).catch(e => setErr(e.message)); }, [person]);
+  const sorted = [...usuals].sort((a, b) => (b.uses || 0) - (a.uses || 0) || (a.sort || 0) - (b.sort || 0));
+  // Things eaten 2+ times that aren't usuals yet.
+  const have = new Set(usuals.flatMap(u => [u.name, u.full_name].filter(Boolean).map(x => x.toLowerCase())));
+  const counts = new Map();
+  entries.filter(e => e.person === person && (e.calories || 0) > 0 && !e.source).forEach(e => { const k = (e.name || "").trim(); if (k && !have.has(k.toLowerCase())) counts.set(k, (counts.get(k) || 0) + 1); });
+  const ideas = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 6).map(x => x[0]);
+  async function tap(u) {
+    await onLog({ name: u.name, calories: u.calories, carbs: u.carbs, protein: u.protein, fat: u.fat, source: "usual:" + u.id });
+    const nu = { ...u, uses: (u.uses || 0) + 1, last_used: new Date().toISOString() };
+    setUsuals(list => list.map(x => x.id === u.id ? nu : x));
+    sbUpsert("food_usual", [nu]).catch(() => {});
+    setFlash(u.name); setTimeout(() => setFlash(""), 2500);
+  }
+  async function lookUp(what) {
+    const q = (what || text).trim(); if (!q) return;
+    setBusy(true); setErr(""); setOffer(null); setText(q);
+    try {
+      const t = await aiAsk(`Someone who is cutting calories eats this regularly: "${q}".
+Estimate its nutrition as usually served (use the restaurant's published numbers when it's a chain item you know).
+Then, if there is a SMALLER version of the same order that keeps the same foods (a 6-inch instead of a footlong, a small fry instead of a large, a 6-piece instead of a 10-piece, dropping a sugary drink or an add-on), give that too. Same foods, less of them. Never swap in a salad or a different food. If it's already the small version, smaller is null.
+Return ONLY JSON: {"usual":{"name":"short name","calories":0,"carbs":0,"protein":0,"fat":0},"smaller":{"name":"short name","change":"what changed, 3-8 words","calories":0,"carbs":0,"protein":0,"fat":0} or null}`, 400);
+      setOffer(aiJson(t));
+    } catch (e) { setErr("Couldn't look that up: " + e.message); }
+    setBusy(false);
+  }
+  async function keep(pick) {
+    const o = offer; if (!o) return;
+    const main = pick === "smaller" && o.smaller ? o.smaller : o.usual;
+    const u = { id: "u" + Math.random().toString(36).slice(2, 10), person, name: main.name, calories: main.calories ?? null, carbs: main.carbs ?? null, protein: main.protein ?? null, fat: main.fat ?? null,
+      full_name: pick === "smaller" && o.smaller ? o.usual.name : null, full_calories: pick === "smaller" && o.smaller ? (o.usual.calories ?? null) : null, sort: usuals.length, uses: 0 };
+    try { await sbUpsert("food_usual", [u]); setUsuals(list => [...list, u]); setOffer(null); setText(""); setAdding(false); }
+    catch (e) { setErr(e.message); }
+  }
+  return (
+    <div style={{background:"var(--cream)",border:"1px solid var(--parchment-dark)",borderRadius:6,padding:12,marginBottom:14}}>
+      <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8}}>
+        <div style={{fontWeight:700,fontSize:14}}>⭐ {person}'s usuals <span style={{fontWeight:400,fontSize:12,color:"var(--ink-light)"}}>tap to log</span></div>
+        {usuals.length > 0 && <button className="btn btn-ghost btn-sm" onClick={() => setEditing(x => !x)}>{editing ? "Done" : "✎"}</button>}
+      </div>
+      {flash && <div style={{fontSize:13,color:"var(--sage)",fontWeight:700,marginBottom:6}}>✓ Logged {flash}</div>}
+      <div style={{display:"flex",flexDirection:"column",gap:6}}>
+        {sorted.map(u => (
+          <div key={u.id} style={{display:"flex",gap:6,alignItems:"stretch"}}>
+            <button className="btn btn-outline" style={{flex:1,textAlign:"left",padding:"8px 12px",textTransform:"none",letterSpacing:0}} onClick={() => !editing && tap(u)}>
+              <div style={{display:"flex",justifyContent:"space-between",gap:8}}><span style={{fontWeight:700}}>{u.name}</span><span style={{whiteSpace:"nowrap"}}>{u.calories != null ? u.calories + " cal" : ""}</span></div>
+              {u.full_name && <div style={{fontSize:11,fontWeight:400,color:"var(--sage)",marginTop:2}}>instead of {u.full_name}{u.full_calories && u.calories != null ? ` · saves ${u.full_calories - u.calories} cal` : ""}</div>}
+            </button>
+            {editing && <button className="btn btn-sm btn-danger" onClick={() => { deleteUsual(u.id); setUsuals(l => l.filter(x => x.id !== u.id)); }}>✕</button>}
+          </div>
+        ))}
+      </div>
+      {!usuals.length && !adding && <p style={{fontSize:13,color:"var(--ink-mid)",margin:"0 0 8px"}}>Save what you usually order or eat, in the size you're going for now. Then logging it is one tap.</p>}
+      {!adding
+        ? <button className="btn btn-ghost btn-sm" style={{marginTop:8}} onClick={() => setAdding(true)}>+ Add a usual</button>
+        : <div style={{marginTop:10}}>
+            <div style={{display:"flex",gap:6}}>
+              <input className="search-input" style={{flex:1}} placeholder="e.g. Wendy's chicken sandwich and large fry" value={text} onChange={e => setText(e.target.value)} onKeyDown={e => { if (e.key === "Enter") lookUp(); }} />
+              <button className="btn btn-primary btn-sm" disabled={!text.trim() || busy} onClick={() => lookUp()}>{busy ? "…" : "Look up"}</button>
+            </div>
+            {!offer && ideas.length > 0 && <div style={{marginTop:8}}>
+              <div style={{fontSize:11,textTransform:"uppercase",letterSpacing:0.5,opacity:0.6,marginBottom:4}}>From what you've logged</div>
+              <div style={{display:"flex",flexWrap:"wrap",gap:4}}>{ideas.map(n => <button key={n} className="btn btn-outline btn-sm" style={{textTransform:"none",letterSpacing:0,fontWeight:400}} onClick={() => lookUp(n)}>{n}</button>)}</div>
+            </div>}
+            {offer && <div style={{marginTop:10,display:"flex",flexDirection:"column",gap:6}}>
+              {offer.smaller && <button className="btn btn-primary" style={{textAlign:"left",textTransform:"none",letterSpacing:0}} onClick={() => keep("smaller")}>
+                Save the smaller one: <strong>{offer.smaller.name}</strong> · {offer.smaller.calories} cal
+                <div style={{fontSize:12,fontWeight:400}}>{offer.smaller.change}{offer.usual.calories != null && offer.smaller.calories != null ? ` · saves ${offer.usual.calories - offer.smaller.calories} cal every time` : ""}</div>
+              </button>}
+              <button className="btn btn-outline" style={{textAlign:"left",textTransform:"none",letterSpacing:0}} onClick={() => keep("usual")}>Save as is: <strong>{offer.usual.name}</strong> · {offer.usual.calories} cal</button>
+            </div>}
+            <button className="btn btn-ghost btn-sm" style={{marginTop:6}} onClick={() => { setAdding(false); setOffer(null); setText(""); }}>Cancel</button>
+          </div>}
+      {err && <p style={{color:"var(--rust)",fontSize:12}}>{err}</p>}
+    </div>
+  );
+}
+
+// Planned meals for the day that aren't in this person's log yet: one tap each.
+function CalendarMealsPanel({ person, date, recipes, entries, onLogged }) {
+  const meals = calendarMealsOn(date, recipes).filter(m => !m.entry.forMember || (memberByName(person) || {}).id === m.entry.forMember);
+  const [portions, setPortions] = useState({});
+  if (!meals.length) return null;
+  const goal = calorieGoalFor(person);
+  return (
+    <div style={{background:"var(--cream)",border:"1px solid var(--parchment-dark)",borderRadius:6,padding:12,marginBottom:14}}>
+      <div style={{fontWeight:700,fontSize:14,marginBottom:8}}>🍽 From the calendar</div>
+      {meals.map(m => {
+        const src = mealSource(date, m.slot, m.recipe.id);
+        const done = entries.some(e => e.person === person && e.source === src);
+        const key = m.slot + m.recipe.id;
+        const k = portions[key] || loadPortion(person, m.recipe.id) || 1;
+        const cal = m.recipe.calories != null ? Math.round(m.recipe.calories * k) : null;
+        return (
+          <div key={key} style={{display:"flex",alignItems:"center",gap:8,padding:"6px 0",borderTop:"1px dashed var(--parchment-dark)",flexWrap:"wrap"}}>
+            <div style={{flex:1,minWidth:140}}>
+              <div style={{fontWeight:700,fontSize:13}}>{m.recipe.title}</div>
+              <div style={{fontSize:11,color:"var(--ink-light)",textTransform:"capitalize"}}>{m.slot}{m.entry.leftover ? " · leftovers" : ""}{cal != null ? ` · ${cal} cal` : " · no calories on this recipe"}</div>
+            </div>
+            {done ? <span style={{fontSize:12,color:"var(--sage)",fontWeight:700}}>✓ Logged</span> : <>
+              <div style={{display:"flex",alignItems:"center",gap:4}}>
+                <button className="scaler-btn" onClick={() => setPortions(p => ({ ...p, [key]: Math.max(0.25, k - 0.25) }))}>−</button>
+                <span style={{fontSize:12,minWidth:58,textAlign:"center"}}>{k} serving{k === 1 ? "" : "s"}</span>
+                <button className="scaler-btn" onClick={() => setPortions(p => ({ ...p, [key]: k + 0.25 }))}>+</button>
+              </div>
+              <button className="btn btn-primary btn-sm" onClick={async () => { savePortion(person, m.recipe.id, k); const e = await logMealPortion(person, m.recipe, date, m.slot, k); if (e) onLogged(e); }}>Log</button>
+            </>}
+          </div>
+        );
+      })}
+      {goal > 0 && <div style={{fontSize:11,color:"var(--ink-light)",marginTop:6}}>Cooking it? Cook Mode shows the plate size that fits your day, and logs it when you tap Made it.</div>}
+    </div>
+  );
+}
+
+// One number for the day.
+function DayNumber({ eaten, goal, onSetGoal }) {
+  if (!goal) return (
+    <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:10}}>
+      <div><div style={{fontSize:26,fontWeight:700,fontFamily:"'Playfair Display',serif"}}>{eaten} cal</div><div style={{fontSize:12,color:"var(--ink-light)"}}>logged today</div></div>
+      <button className="btn btn-outline btn-sm" onClick={onSetGoal}>Set a daily target</button>
+    </div>
+  );
+  const left = goal - eaten;
+  const pct = Math.min(100, Math.max(0, Math.round(eaten / goal * 100)));
+  const color = left < 0 ? "#b84a2e" : pct >= 85 ? "#d4891a" : "var(--sage)";
+  return (
+    <div style={{marginBottom:12}}>
+      <div style={{display:"flex",alignItems:"baseline",justifyContent:"space-between"}}>
+        <div style={{fontSize:30,fontWeight:700,fontFamily:"'Playfair Display',serif",color}}>{left >= 0 ? left.toLocaleString() : Math.abs(left).toLocaleString()}<span style={{fontSize:15,fontWeight:400}}> cal {left >= 0 ? "left" : "over"}</span></div>
+        <div style={{fontSize:12,color:"var(--ink-light)"}}>{eaten.toLocaleString()} of {goal.toLocaleString()}</div>
+      </div>
+      <div style={{height:12,background:"var(--parchment-dark)",borderRadius:6,overflow:"hidden",marginTop:6}}>
+        <div style={{height:"100%",width:pct+"%",background:color,borderRadius:6,transition:"width 0.4s"}}/>
+      </div>
+    </div>
+  );
+}
+
 function GoalBar({ label, consumed, goal, unit, color }) {
   if (!goal) return (
     <div style={{display:"flex",justifyContent:"space-between",fontSize:13,padding:"6px 0"}}>
@@ -8969,6 +9208,21 @@ function FoodLogTab({ recipes=[] }) {
   const [savedFoods, setSavedFoods] = useState(loadSavedFoods);
 
   useEffect(()=>{ saveFoodLogPrefs(prefs); },[prefs]);
+  // The daily calorie target is shared through the household record, so it is
+  // the same on every phone and the AI helper can see it.
+  useEffect(()=>{
+    fetchHousehold().then(()=>{
+      setPrefs(pr=>{
+        const goals = {...(pr.goals||{})};
+        let changed = false;
+        pr.people.forEach(nm=>{ const m=memberByName(nm); if (m && m.calorie_goal && (goals[nm]||{}).calorieGoal!==m.calorie_goal) { goals[nm]={...(goals[nm]||{}), calorieGoal:m.calorie_goal}; changed=true; } });
+        return changed ? {...pr, goals} : pr;
+      });
+    }).catch(()=>{});
+  },[]);
+  function shareGoals() {
+    prefs.people.forEach(nm=>{ const m=memberByName(nm); const g=(prefs.goals?.[nm]||{}).calorieGoal||null; if (m && (m.calorie_goal||null)!==g) saveHouseholdMember({...m, calorie_goal:g}).catch(()=>{}); });
+  }
   useEffect(()=>{ saveFoodLog(entries); },[entries]);
   useEffect(()=>{ saveSavedFoods(savedFoods); },[savedFoods]);
 
@@ -8994,7 +9248,7 @@ function FoodLogTab({ recipes=[] }) {
     (async()=>{
       const rows = await pullFoodLog();
       if (rows && rows.length>0) {
-        const mapped = rows.map(r=>({ id:r.id, person:r.person, date:r.date, time:r.time||"", name:r.name, calories:r.calories, carbs:r.carbs, protein:r.protein, fat:r.fat, weight:r.weight??null }));
+        const mapped = rows.map(r=>({ id:r.id, person:r.person, date:r.date, time:r.time||"", name:r.name, calories:r.calories, carbs:r.carbs, protein:r.protein, fat:r.fat, weight:r.weight??null, source:r.source||null }));
         setEntries(mapped);
       }
       setPulled(true);
@@ -9007,8 +9261,8 @@ function FoodLogTab({ recipes=[] }) {
     setShowWhoPicker(false);
   }
 
-  async function addEntry({ name, calories, carbs, protein=null, fat=null, weight=null }) {
-    const entry = { id:"f"+Math.random().toString(36).slice(2,10), person:activePerson, date:viewDate, time:new Date().toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"}), name, calories, carbs, protein, fat, weight };
+  async function addEntry({ name, calories, carbs, protein=null, fat=null, weight=null, source=null }) {
+    const entry = { id:"f"+Math.random().toString(36).slice(2,10), person:activePerson, date:viewDate, time:new Date().toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"}), name, calories, carbs, protein, fat, weight, source };
     setEntries(es=>[...es, entry]);
     await pushFoodLogEntry(entry);
   }
@@ -9304,13 +9558,13 @@ function FoodLogTab({ recipes=[] }) {
       {!isToday && <div style={{textAlign:"center",marginBottom:10}}><button className="btn btn-ghost btn-sm" onClick={()=>setViewDate(todayKey())}>Jump to today</button></div>}
 
       <div style={{background:"var(--cream)",border:"1px solid var(--parchment-dark)",borderRadius:6,padding:"12px 16px",marginBottom:14}}>
-        <GoalBar label="Calories" consumed={netCal} goal={personGoals.calorieGoal||0} unit=" cal" color="var(--sage)"/>
+        <DayNumber eaten={netCal} goal={personGoals.calorieGoal||0} onSetGoal={()=>setShowSettings(true)} />
         {burnedCal>0 && (
           <div style={{fontSize:11,color:"var(--ink-light)",margin:"-4px 0 10px"}}>
             🍽 {eatenCal} eaten − 🏃 {burnedCal} burned = <strong style={{color:"var(--ink)"}}>{netCal} net</strong>
           </div>
         )}
-        <GoalBar label="Carbs" consumed={totalCarbs} goal={personGoals.carbGoal||0} unit="g" color="#5a7a9a"/>
+        {personGoals.carbGoal>0 && <GoalBar label="Carbs" consumed={totalCarbs} goal={personGoals.carbGoal||0} unit="g" color="#5a7a9a"/>}
         <div style={{display:"flex",gap:8,alignItems:"center",marginTop:12,paddingTop:12,borderTop:"1px dashed var(--parchment-dark)"}}>
           <span style={{fontSize:12,fontWeight:700,color:"var(--ink-mid)",whiteSpace:"nowrap"}}>🏃 Burned</span>
           <input className="form-input" type="number" inputMode="numeric" placeholder="cal" value={burnInput}
@@ -9338,6 +9592,8 @@ function FoodLogTab({ recipes=[] }) {
         <WeightSparkline points={weightHistory} unit={weightUnit} />
       </div>
 
+      <CalendarMealsPanel person={activePerson} date={viewDate} recipes={recipes} entries={entries} onLogged={e=>setEntries(es=>[...es, e])} />
+      <UsualsPanel person={activePerson} entries={entries} onLog={addEntry} />
       <div style={{background:"var(--parchment-dark)",borderRadius:6,padding:12,marginBottom:14}}>
         <div style={{display:"flex",gap:6,marginBottom:10}}>
           <button className={`btn btn-sm ${mode==="quick"?"btn-primary":"btn-outline"}`} onClick={()=>setMode("quick")}>Type food</button>
@@ -9616,7 +9872,8 @@ function FoodLogTab({ recipes=[] }) {
                 ))}
               </div>
             </div>
-            <button className="btn btn-primary" onClick={()=>setShowSettings(false)}>Done</button>
+            <p style={{fontSize:12,color:"var(--ink-light)",marginTop:0}}>The calorie goal is shared with every phone and the AI food helper. Ask your doctor what daily number is right for you.</p>
+            <button className="btn btn-primary" onClick={()=>{ shareGoals(); setShowSettings(false); }}>Done</button>
           </div>
         </div>
       )}
