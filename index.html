@@ -355,6 +355,7 @@ const UNIT_DISPLAY = { tablespoon:"tbsp", teaspoon:"tsp", cup:"cup", ounce:"oz",
 function parseIngredient(raw) {
   if (raw === null || raw === undefined) return { amount:null, unitKey:null, unitDisplay:"", name:"", raw:"" };
   if (typeof raw !== "string") raw = String(raw);
+  raw = stripVersionTag(raw);
   const frac = {"½":0.5,"⅓":1/3,"⅔":2/3,"¼":0.25,"¾":0.75,"⅛":0.125};
   let str = raw.trim();
   // "4½" / "4 ½" -> 4.5 (plain replace turned "4½" into "40.5")
@@ -1640,7 +1641,18 @@ function DetailHero({safe, onCook, onEdit, onDelete, onLightbox}) {
 function RecipeDetail({recipe,onBack,onEdit,onDelete,onCook,onLightbox,onSetRating,onToggleStaple,onQuickPhoto,onAddToPlan,onMadeIt,onSaveRecipe}) {
   const [madeTick, setMadeTick] = useState(0);
   const [adapting, setAdapting] = useState(false);
+  const [picking, setPicking] = useState(false);
+  const [ver, setVer] = useState("all");
   const safe = normalizeRecipe({...recipe});
+  const versions = recipeVersions(safe);
+  const showVer = versions.some(v => v === ver) ? ver : "all";
+  // What the page shows: every line with its version chip, or one version only.
+  const view = showVer === "all"
+    ? { ...safe, ingredients: safe.ingredients.map(stripVersionTag), steps: safe.steps.map(stripVersionTag) }
+    : applyVersions(safe, [{ version: showVer, who: [], portions: 1 }]);
+  const chips = showVer === "all" ? { ings: safe.ingredients.map(x => splitVersionTag(x).tags), steps: safe.steps.map(x => splitVersionTag(x).tags) } : { ings: [], steps: [] };
+  const verChip = tags => tags && tags.length ? <span style={{display:"inline-block",fontSize:11,fontWeight:700,background:"var(--saffron)",color:"white",borderRadius:10,padding:"1px 8px",marginRight:6,verticalAlign:"middle"}}>{tags.join(" + ")}</span> : null;
+  const cook = () => versions.length ? setPicking(true) : onCook(safe, scale);
     const [servings, setServings] = useState(safe.servings);
   const base = safe.servings;
   const scale = servings / base;
@@ -1669,7 +1681,7 @@ function RecipeDetail({recipe,onBack,onEdit,onDelete,onCook,onLightbox,onSetRati
         </label>
         <button className="recipe-action-btn recipe-action-btn-edit" onClick={()=>onEdit(safe)}>Edit</button>
         <button className="recipe-action-btn recipe-action-btn-edit" onClick={()=>onAddToPlan(safe)}>📅 Plan</button>
-        <button className="recipe-action-btn recipe-action-btn-cook" onClick={()=>onCook(safe, scale)}>▶ Cook</button>
+        <button className="recipe-action-btn recipe-action-btn-cook" onClick={cook}>▶ Cook</button>
         <button className="recipe-action-btn recipe-action-btn-danger" onClick={()=>onDelete(safe.id)}>🗑</button>
       </div>
       <div style={{display:'flex',flexWrap:'wrap',alignItems:'center',gap:8,padding:'10px 4px 4px'}}>
@@ -1684,9 +1696,10 @@ function RecipeDetail({recipe,onBack,onEdit,onDelete,onCook,onLightbox,onSetRati
         {householdPeople().length>0&&<button className="btn btn-ghost rate-chip" title="Make it work for someone who won't eat part of it" onClick={()=>setAdapting(true)}>🔁 Adapt for…</button>}
       </div>
       <MealConflicts recipe={safe} />
+      {picking&&<VersionPicker recipe={safe} onClose={()=>setPicking(false)} onCook={sel=>{setPicking(false); onCook(applyVersions(safe, sel), scale);}} />}
       {adapting&&<AdaptModal recipe={safe} onSaveRecipe={r=>onSaveRecipe&&onSaveRecipe(r)} onEditNew={r=>{setAdapting(false); onEdit(r);}} onClose={()=>setAdapting(false)} />}
       <div className="detail-panel">
-        <DetailHero safe={safe} onCook={()=>onCook(safe, scale)} onEdit={()=>onEdit(safe)} onDelete={()=>onDelete(safe.id)} onLightbox={onLightbox} />
+        <DetailHero safe={safe} onCook={cook} onEdit={()=>onEdit(safe)} onDelete={()=>onDelete(safe.id)} onLightbox={onLightbox} />
 
         <div className="detail-content">
           <div className="detail-title">{safe.title}</div>
@@ -1736,8 +1749,14 @@ function RecipeDetail({recipe,onBack,onEdit,onDelete,onCook,onLightbox,onSetRati
             {scale!==1 && <span className="scaler-original">(recipe makes {base})</span>}
             {scale!==1 && safe.calories && <span style={{marginLeft:"auto",fontSize:13,color:"var(--saffron)",fontWeight:700}}>{Math.round(safe.calories * servings)} kcal total</span>}
           </div>
+          {versions.length>0 && (
+            <div style={{display:"flex",flexWrap:"wrap",alignItems:"center",gap:6,margin:"4px 0 10px"}}>
+              <span style={{fontSize:12,fontWeight:700,textTransform:"uppercase",letterSpacing:1,color:"var(--ink-mid)"}}>Show</span>
+              {["all", ...versions].map(v => <button key={v} className={`btn btn-sm ${showVer===v?"btn-primary":"btn-outline"}`} onClick={()=>setVer(v)}>{v==="all"?"All versions":v}</button>)}
+            </div>
+          )}
           <ul className="ingredient-list">
-            {safe.ingredients.map((ing,i)=>{
+            {view.ingredients.map((ing,i)=>{
               let ingStr;
               if (ing === null || ing === undefined) {
                 ingStr = "";
@@ -1757,6 +1776,7 @@ function RecipeDetail({recipe,onBack,onEdit,onDelete,onCook,onLightbox,onSetRati
               const hasAmt = p.amount !== null && scale !== 1;
               return (
                 <li key={i}>
+                  {verChip(chips.ings[i])}
                   {hasAmt
                     ? <><span className="ing-amount">{formatAmount(p.amount,scale,p.unitKey)} {p.unitDisplay}</span><span className="ing-name">{p.name}</span></>
                     : <span className="ing-name" style={{flex:"unset"}}>{ingStr}</span>
@@ -1767,7 +1787,7 @@ function RecipeDetail({recipe,onBack,onEdit,onDelete,onCook,onLightbox,onSetRati
           </ul>
 
           <div className="detail-section-title">Method</div>
-          <ol className="step-list">{scaleRecipeSteps(safe, scale).map((st,i)=><li key={i}>{st.text.split(/(‹[^›]*›)/).map((part,j)=>part.charAt(0)==="‹" ? <mark key={j} style={{background:"rgba(234,170,0,0.25)",color:"inherit",padding:"0 3px",borderRadius:3,fontWeight:700}}>{part.slice(1,-1)}</mark> : part)}</li>)}</ol>
+          <ol className="step-list">{scaleRecipeSteps(view, scale).map((st,i)=><li key={i}>{verChip(chips.steps[i])}{st.text.split(/(‹[^›]*›)/).map((part,j)=>part.charAt(0)==="‹" ? <mark key={j} style={{background:"rgba(234,170,0,0.25)",color:"inherit",padding:"0 3px",borderRadius:3,fontWeight:700}}>{part.slice(1,-1)}</mark> : part)}</li>)}</ol>
         </div>
       </div>
     </div>
@@ -1983,7 +2003,7 @@ const CM_SECTION_RE = /^\s*(for the .*|for .*:|.*:\s*|keyword:.*|bowl \d.*|optio
 function parseIngLine(raw, parsed) {
   const out = { raw: raw || "", qty: null, qtyMax: null, unit: null, unitKind: null, item: "", prep: "", header: false, sizeNote: "", qtyText: "" };
   if (!raw || typeof raw !== "string") return out;
-  let s = raw.trim();
+  let s = stripVersionTag(raw).trim();
   if (CM_SECTION_RE.test(s) && !/^\s*[\d½⅓⅔¼¾⅛]/.test(s)) { out.header = true; out.item = s.replace(/:\s*$/, ""); return out; }
   if (parsed && parsed.item == null && parsed.qty == null && parsed.unit == null) { out.header = true; out.item = s.replace(/:\s*$/, ""); return out; }
 
@@ -2464,15 +2484,190 @@ function cmStepQty(text, p) {
   return null;
 }
 
+// ── Recipe versions (No heat / Mild / Hot …) ─────────────────────────────
+// A recipe line that belongs to only some versions starts with a tag:
+//   "[Hot] 1/3 cup HI Spice Sriracha"   "[Mild, Hot] Toss in the glaze"
+// Untagged lines are shared. A step tagged [Split] says how to divide the batch
+// and only shows when more than one version is being made. Amounts on tagged
+// lines are for the WHOLE batch made that way; the app scales them to each
+// version's share of the portions.
+const VERSION_TAG_RE = /^\s*\[([A-Za-z][A-Za-z0-9 '&+,\/-]{0,58})\]\s*/;
+function splitVersionTag(x) {
+  const str = typeof x === "string" ? x : String(x == null ? "" : x);
+  const m = str.match(VERSION_TAG_RE);
+  if (!m) return { tags: [], text: str };
+  return { tags: m[1].split(/\s*[,\/+]\s*/).map(t => t.trim()).filter(Boolean), text: str.slice(m[0].length) };
+}
+function stripVersionTag(x) { return typeof x === "string" ? splitVersionTag(x).text : x; }
+const isSplitTag = t => /^split$/i.test(t);
+function versionHeat(name) {
+  const n = String(name || "").toLowerCase();
+  if (/no heat|none|plain|no spice|not spicy|kid/.test(n)) return "none";
+  if (/mild/.test(n)) return "mild";
+  if (/medium|\bmed\b/.test(n)) return "medium";
+  if (/extra hot|very hot|xhot/.test(n)) return "xhot";
+  if (/hot|spicy/.test(n)) return "hot";
+  return null;
+}
+function versionRank(name) { const r = { none: 0, mild: 1, medium: 2, hot: 3, xhot: 4 }[versionHeat(name)]; return r == null ? 9 : r; }
+// Version names in a recipe, mildest first. A recipe needs two or more to count.
+function recipeVersions(recipe) {
+  const seen = new Map();
+  [...((recipe && recipe.ingredients) || []), ...((recipe && recipe.steps) || [])].forEach(x => {
+    if (typeof x !== "string") return;
+    splitVersionTag(x).tags.forEach(t => { if (!isSplitTag(t) && !seen.has(t.toLowerCase())) seen.set(t.toLowerCase(), t); });
+  });
+  const list = [...seen.values()];
+  return list.length >= 2 ? list.map((v, i) => [v, i]).sort((a, b) => (versionRank(a[0]) - versionRank(b[0])) || (a[1] - b[1])).map(x => x[0]) : [];
+}
+// Which version a household member gets by default, from their heat level.
+function defaultVersionFor(person, versions) {
+  if (!versions.length) return "";
+  const byHeat = h => versions.find(v => versionHeat(v) === h);
+  const want = (person && person.heat) || (person && person.plain ? "none" : "");
+  const order = { none: ["none", "mild"], mild: ["mild", "none", "medium"], medium: ["medium", "hot", "mild"], hot: ["hot", "xhot", "medium"] }[want];
+  if (order) for (const h of order) { const v = byHeat(h); if (v) return v; }
+  return byHeat("mild") || byHeat("medium") || versions.find(v => versionHeat(v) !== "none") || versions[0];
+}
+// Saved picks: { recipeId: { personId: "Hot" | "" } }  ("" = not eating)
+const VERSION_PICKS_KEY = "recipebook_versions_v1";
+function loadVersionPicks(recipeId) { try { return (JSON.parse(localStorage.getItem(VERSION_PICKS_KEY) || "{}") || {})[recipeId] || null; } catch { return null; } }
+function saveVersionPicks(recipeId, picks) { try { const all = JSON.parse(localStorage.getItem(VERSION_PICKS_KEY) || "{}") || {}; all[recipeId] = picks; localStorage.setItem(VERSION_PICKS_KEY, JSON.stringify(all)); } catch {} }
+function versionPicksFor(recipe) {
+  const versions = recipeVersions(recipe);
+  const saved = loadVersionPicks(recipe.id) || {};
+  const picks = {};
+  householdPeople().forEach(p => {
+    const v = saved[p.id];
+    picks[p.id] = v === "" ? "" : (v && versions.some(x => x.toLowerCase() === String(v).toLowerCase()) ? v : defaultVersionFor(p, versions));
+  });
+  return picks;
+}
+// picks -> [{version, who:[names], portions}] in recipe version order
+function picksToSelection(picks, versions) {
+  const people = householdPeople();
+  return versions.map(v => {
+    const who = people.filter(p => picks[p.id] && picks[p.id].toLowerCase() === v.toLowerCase()).map(p => p.name);
+    return { version: v, who, portions: who.length };
+  }).filter(x => x.portions > 0);
+}
+// "3 tbsp sriracha" × 1/3 -> "1 tbsp sriracha"
+function scaleIngredientLine(text, share) {
+  if (!share || Math.abs(share - 1) < 1e-6) return text;
+  const p = parseIngLine(text);
+  if (p.header || p.qty == null || p._inlineQty) return text;
+  const qm = text.match(CM_QTY_RE);
+  if (!qm) return text;
+  let rest = text.slice(qm[0].length);
+  let unit = null;
+  const um = rest.match(/^\s*([A-Za-z.]+)\b\.?\s*/);
+  if (um && p.unit) { const u = cmLookupUnit(um[1].replace(/\.$/, "")); if (u) { unit = u.key; rest = rest.slice(um[0].length).replace(/^of\s+/i, ""); } }
+  rest = rest.replace(/^\s+/, "");
+  if (!unit) {
+    const n = p.qty * share, n2 = p.qtyMax != null ? p.qtyMax * share : null;
+    return (cmFormatNumber(n) + (n2 != null ? "–" + cmFormatNumber(n2) : "") + " " + rest).trim();
+  }
+  let a = cmNormalizeUnit(p.qty * share, unit); a = cmBestUnit(a.n, a.unit);
+  let amt = cmFormatNumber(a.n);
+  if (p.qtyMax != null) { const b = cmNormalizeUnit(p.qtyMax * share, unit); amt = b.unit === a.unit ? amt + "–" + cmFormatNumber(b.n) : amt; }
+  return (amt + " " + cmUnitLabel(a.unit, a.n) + " " + rest).trim();
+}
+// Turn a versioned recipe into a plain one for these picks: drop lines for
+// versions nobody is having, scale version lines to their share, label who
+// each version-only step and ingredient is for, and show the split step.
+function applyVersions(recipe, selection) {
+  const versions = recipeVersions(recipe);
+  if (!versions.length) return recipe;
+  const active = (selection || []).filter(x => x.portions > 0);
+  const act = new Map(active.map(x => [x.version.toLowerCase(), x]));
+  // Versions that add something (sauce, spice…) share the version-only amounts.
+  // A version that only leaves things off ("No heat": strips pulled before the
+  // glaze) takes no share, so Hot's sriracha is sized to Hot's part of the glaze.
+  const adds = new Set();
+  (recipe.ingredients || []).forEach(raw => splitVersionTag(raw).tags.forEach(t => { if (!isSplitTag(t)) adds.add(t.toLowerCase()); }));
+  const sharing = active.filter(x => adds.has(x.version.toLowerCase()));
+  const total = (sharing.length ? sharing : active).reduce((a, x) => a + x.portions, 0) || 1;
+  const multi = active.length > 1;
+  const mine = tags => tags.filter(t => !isSplitTag(t) && act.has(t.toLowerCase()));
+  const shareOf = tags => mine(tags).reduce((a, t) => a + act.get(t.toLowerCase()).portions, 0) / total;
+  const label = tags => {
+    const xs = mine(tags).map(t => act.get(t.toLowerCase()));
+    const names = xs.flatMap(x => x.who || []);
+    return xs.map(x => x.version).join(" + ") + (names.length ? " (" + names.join(", ") + ")" : "");
+  };
+  const baseIngs = (recipe.ingredients || []).map(x => parseIngLine(typeof x === "string" ? x : String(x || "")));
+  const ingredients = [], labels = [], ingTags = [];
+  (recipe.ingredients || []).forEach(raw => {
+    const { tags, text } = splitVersionTag(raw);
+    const vt = tags.filter(t => !isSplitTag(t));
+    if (!vt.length) { ingredients.push(text); labels.push(""); ingTags.push([]); return; }
+    const sh = shareOf(vt);
+    if (sh <= 0) return;
+    ingredients.push(scaleIngredientLine(text, sh));
+    labels.push(multi ? "for " + label(vt) : "");
+    ingTags.push(mine(vt).map(t => t.toLowerCase()));
+  });
+  let splitText = "Divide it: " + active.map(x => x.version + (x.who && x.who.length ? " for " + x.who.join(", ") : "") + " — " + x.portions + (x.portions === 1 ? " portion" : " portions")).join("; ") + ".";
+  if (sharing.length && sharing.length < active.length) splitText += " " + (sharing.length === 1 ? "All the sauce goes to " + sharing[0].version + "." : "Sauce only for " + sharing.map(x => x.version + " " + x.portions + (x.portions === 1 ? " part" : " parts")).join(", ") + ".");
+  const steps = [], stepTags = [];
+  let splitShown = false;
+  (recipe.steps || []).forEach(raw => {
+    const { tags, text } = splitVersionTag(raw);
+    if (tags.some(isSplitTag)) { if (multi) { steps.push(text + " " + splitText); stepTags.push([]); splitShown = true; } return; }
+    const vt = tags;
+    if (!vt.length) { steps.push(text); stepTags.push([]); return; }
+    const sh = shareOf(vt);
+    if (sh <= 0) return;
+    if (multi && !splitShown) { steps.push("Split the batch. " + splitText); stepTags.push([]); splitShown = true; }
+    let t = text;
+    if (sh < 0.999) { try { t = scaleStepText(text, sh, baseIngs, matchStepIngredients(text, baseIngs), x => x).text; } catch (e) {} }
+    steps.push(multi ? label(vt) + ": " + t : t);
+    stepTags.push(mine(vt).map(t => t.toLowerCase()));
+  });
+  return { ...recipe, ingredients, steps, ingredientsParsed: null, ingredients_parsed: null, _versioned: true, _versionLabels: labels,
+    _versionIngTags: ingTags, _versionStepTags: stepTags,
+    _versionSummary: active.map(x => x.version + (x.who && x.who.length ? " (" + x.who.join(", ") + ")" : "")).join(" · ") };
+}
+// In a versioned recipe, a step only gets ingredient chips from its own
+// version(s): the Mild step never shows the Hot sriracha, and a version's own
+// line wins over a shared line with the same name ("2 tsp guava jam" for Mild
+// vs the base "1/2 cup guava jam").
+function versionFilterMatches(matched, stepTags, ingTags, ings) {
+  if (!ingTags || !ingTags.length) return matched;
+  const st = stepTags || [];
+  const fit = idx => {
+    const it = ingTags[idx] || [];
+    if (!st.length) return it.length ? 0 : 2; // shared steps never show version-only lines
+    if (!it.length) return 1;
+    return it.some(t => st.includes(t)) ? 2 : 0;
+  };
+  const words = idx => cmWords((ings[idx] && ings[idx].item) || "").map(cmSingular).filter(w => !CM_STOP.has(w) && w.length > 2);
+  const kept = matched.filter(m => fit(m.idx) > 0);
+  return kept.filter(m => !kept.some(o => o.idx !== m.idx && fit(o.idx) > fit(m.idx) && words(o.idx).some(w => words(m.idx).includes(w))));
+}
+
+// Calendar / dinner path: no picker, so use the last picks (or household defaults).
+function autoVersions(recipe) {
+  if (!recipe || recipe._versioned) return recipe;
+  const versions = recipeVersions(recipe);
+  if (!versions.length) return recipe;
+  const sel = picksToSelection(versionPicksFor(recipe), versions);
+  return applyVersions(recipe, sel.length ? sel : [{ version: versions[0], who: [], portions: 1 }]);
+}
+
 // ── Building cook-mode step lists ────────────────────────────────────────
 function buildCookSteps(recipe, scale) {
+  recipe = autoVersions(recipe);
   const s = scale && scale > 0 ? scale : 1;
   const parsedRows = Array.isArray(recipe.ingredientsParsed) && recipe.ingredientsParsed.length === (recipe.ingredients || []).length ? recipe.ingredientsParsed : null;
   const ings = (recipe.ingredients || []).map((raw, i) => parseIngLine(typeof raw === "string" ? raw : String(raw || ""), parsedRows ? parsedRows[i] : null));
   const scaled = ings.map(p => scaleIng(p, s));
-  const rawSteps = (recipe.steps || []).map(st => typeof st === "string" ? st : (st && (st.content || st.text || st.instruction)) || String(st || "")).filter(t => !isJunkStep(t));
+  (recipe._versionLabels || []).forEach((l, i) => { if (l && scaled[i]) scaled[i].forWho = l; });
+  const stepTagsAll = recipe._versionStepTags || [];
+  const rawStepsT = (recipe.steps || []).map((st, k) => ({ text: typeof st === "string" ? st : (st && (st.content || st.text || st.instruction)) || String(st || ""), tags: stepTagsAll[k] || [] })).filter(x => !isJunkStep(x.text));
+  const rawSteps = rawStepsT.map(x => x.text);
   const steps = rawSteps.map((text, i) => {
-    const matched = matchStepIngredients(text, ings);
+    const matched = versionFilterMatches(matchStepIngredients(text, ings), rawStepsT[i].tags, recipe._versionIngTags, ings);
     const st = scaleStepText(text, s, ings, matched);
     const { title, body } = splitStepTitle(st.text);
     return {
@@ -2721,7 +2916,7 @@ function CookModeOverlay({ plan, isDinner, onClose, onMadeIt }) {
                 return (
                   <div key={j} className={"cook-need" + (checked[key] ? " done" : "")} onClick={() => toggle(key)}>
                     <div className={"cook-need-amt" + (ing.amount ? "" : " none")}>{ing.amount || "—"}</div>
-                    <div className="cook-need-name">{ing.amount ? (ing.sizeNote ? (/^(large|medium|small|whole)$/i.test(ing.sizeNote) ? ing.sizeNote + " " : "(" + ing.sizeNote + ") ") : "") + ing.item : ing.raw}{ing.prep && ing.amount ? <span className="cook-need-prep">{ing.prep}</span> : null}</div>
+                    <div className="cook-need-name">{ing.amount ? (ing.sizeNote ? (/^(large|medium|small|whole)$/i.test(ing.sizeNote) ? ing.sizeNote + " " : "(" + ing.sizeNote + ") ") : "") + ing.item : ing.raw}{ing.prep && ing.amount ? <span className="cook-need-prep">{ing.prep}</span> : null}{ing.forWho ? <span className="cook-need-prep">· {ing.forWho}</span> : null}</div>
                   </div>
                 );
               })}
@@ -2756,7 +2951,7 @@ function CookModeOverlay({ plan, isDinner, onClose, onMadeIt }) {
               return (
                 <div key={n.idx} className={"cook-need" + (n.strength < 2 ? " mention" : "") + (checked[key] ? " done" : "")} onClick={() => toggle(key)}>
                   <div className={"cook-need-amt" + (n.amount ? "" : " none")}>{n.amount || "—"}</div>
-                  <div className="cook-need-name">{n.item}{n.prep ? <span className="cook-need-prep">{n.prep}</span> : null}</div>
+                  <div className="cook-need-name">{n.item}{n.prep ? <span className="cook-need-prep">{n.prep}</span> : null}{n.forWho ? <span className="cook-need-prep">· {n.forWho}</span> : null}</div>
                 </div>
               );
             })}
@@ -8085,6 +8280,44 @@ function SidePickerModal({ member, recipes, onPick, onClose }) {
   );
 }
 
+// Who's having which version tonight. Starts from the last picks for this
+// recipe, else from each person's heat level; picks are remembered.
+function VersionPicker({ recipe, onCook, onClose }) {
+  const versions = recipeVersions(recipe);
+  const people = householdPeople();
+  const [picks, setPicks] = useState(() => versionPicksFor(recipe));
+  const sel = picksToSelection(picks, versions);
+  const allOne = v => setPicks(pk => Object.fromEntries(people.map(p => [p.id, pk[p.id] === "" ? "" : v])));
+  function start() { saveVersionPicks(recipe.id, picks); onCook(sel); }
+  return (
+    <div className="modal-overlay" onClick={e => e.target === e.currentTarget && onClose()}>
+      <div className="modal" style={{maxWidth:460}}>
+        <div className="modal-title">Who's having what?</div>
+        <div style={{display:"flex",flexWrap:"wrap",alignItems:"center",gap:6,marginBottom:14}}>
+          <span style={{fontSize:13,color:"var(--ink-mid)"}}>Everyone:</span>
+          {versions.map(v => <button key={v} className="btn btn-sm btn-outline" onClick={() => allOne(v)}>{v}</button>)}
+        </div>
+        {people.map(p => (
+          <div key={p.id} style={{display:"flex",alignItems:"center",gap:6,flexWrap:"wrap",marginBottom:8}}>
+            <strong style={{fontSize:14,minWidth:52}}>{p.name}</strong>
+            {versions.map(v => <button key={v} className={`btn btn-sm ${picks[p.id] === v ? "btn-primary" : "btn-ghost"}`} style={{padding:"3px 9px"}}
+              onClick={() => setPicks(pk => ({ ...pk, [p.id]: v }))}>{v}</button>)}
+            <button className={`btn btn-sm ${picks[p.id] === "" ? "btn-primary" : "btn-ghost"}`} style={{padding:"3px 9px"}} title="Not eating this"
+              onClick={() => setPicks(pk => ({ ...pk, [p.id]: "" }))}>—</button>
+          </div>
+        ))}
+        <p style={{fontSize:13,color:"var(--ink-mid)",margin:"10px 0"}}>
+          {sel.length ? (sel.length === 1 ? `Just ${sel[0].version}: no splitting, you'll only see the ${sel[0].version} steps.` : `Splitting into ${sel.map(x => x.version).join(", ")}. Each version's steps show when you get to them.`) : "Pick at least one person."}
+        </p>
+        <div style={{display:"flex",gap:8}}>
+          <button className="btn btn-primary" disabled={!sel.length} onClick={start}>▶ Cook</button>
+          <button className="btn btn-ghost" onClick={onClose}>Cancel</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // Heat levels a person can have; used by Adapt and the AI prompts.
 const HEAT_LEVELS = [["none", "No heat"], ["mild", "Mild"], ["medium", "Medium"], ["hot", "Hot"]];
 
@@ -8150,15 +8383,31 @@ function AdaptModal({ recipe, onSaveRecipe, onEditNew, onClose }) {
     } catch (e) { setErr(e.message); }
     setBusy("");
   }
-  async function splitVersion() {
-    setBusy("splitv"); setErr("");
+  const existing = recipeVersions(recipe);
+  const wantVersions = [...new Set(chosen.map(p => {
+    const h = heat[p.id];
+    return h === "none" || p.plain ? "No heat" : h === "mild" ? "Mild" : h === "medium" ? "Medium" : h === "hot" ? "Hot" : "";
+  }).filter(Boolean))].sort((a, b) => versionRank(a) - versionRank(b));
+  async function buildVersions() {
+    setBusy("versions"); setErr("");
     try {
-      const t = await ask(`${householdSummary()}\n\n${recipeText}\n\n${splitRules}\n\nRewrite the recipe as a split-batch version for Cook Mode. Shared steps stay as they are. At the split, give each person their own step that starts with their name, like "Chris's portion: ..." or "Sue's portion: ...", in the order they're done. Label per-person ingredients in the ingredient list, like "1 tbsp sriracha (Ed's glaze)", with amounts scaled to that share. Return ONLY a JSON object, no markdown, with fields title, description, servings, prepTime, cookTime, ingredients (array of strings), steps (array of strings), notes. The title is the original title plus " (split: ${names})".`, 4000);
+      const vs = wantVersions.length >= 2 ? wantVersions : (existing.length ? existing : ["No heat", "Mild", "Hot"]);
+      const t = await ask(`${recipeText}\n\nAdd versions to this recipe so one batch can be cooked and split: ${vs.join(", ")}.\n`
+        + `Rules for the result:\n`
+        + `- Lines everyone gets have no tag. A line for only some versions starts with the version names in square brackets, e.g. "[Hot] 1/3 cup sriracha" or "[Mild, Hot] Toss the strips in the glaze".\n`
+        + `- Use exactly these version names: ${vs.join(", ")}. Only those, spelled the same way.\n`
+        + `- Amounts on tagged lines are for the WHOLE batch made that way, as if everyone had that version. The app scales them down to each version's share.\n`
+        + `- Add one step tagged [Split] at the point where the batch is divided, e.g. "[Split] Divide the base glaze and the strips into one bowl per version." Don't give portions; the app adds them.\n`
+        + `- Each version step stands on its own and says exactly what to do for that version. Name the ingredients but don't repeat their amounts in the step; Cook Mode shows each version's scaled amount next to the step. "No heat" means that portion is pulled before any spicy step, with sauce or glaze left off or served on the side.\n`
+        + `- Keep the shared steps, wording and amounts as they are.\n`
+        + `Return ONLY a JSON object, no markdown, with fields ingredients (array of strings), steps (array of strings), notes (string).`, 4000);
       const s = t.indexOf("{"), e = t.lastIndexOf("}");
       const j = JSON.parse(t.slice(s, e + 1));
-      onEditNew({ ...recipe, ...j, id: uid(), photos: [], photo: null, rating: null, staple: false, favorite: false,
-        tags: [...new Set([...(recipe.tags || []), "adapted", "split-batch"])], source: recipe.source || "", key_ingredients: undefined });
-    } catch (e) { setErr("Couldn't build the split version: " + e.message); }
+      if (!Array.isArray(j.ingredients) || !Array.isArray(j.steps)) throw new Error("the AI didn't return ingredients and steps");
+      // Same recipe, same id: opens in the editor so you can look it over and save.
+      onEditNew({ ...recipe, ingredients: j.ingredients, steps: j.steps, notes: j.notes || recipe.notes || "", ingredientsParsed: undefined, key_ingredients: undefined,
+        tags: [...new Set([...(recipe.tags || []).filter(t => t !== "split-batch"), "versions"])] });
+    } catch (e) { setErr("Couldn't build versions: " + e.message); }
     setBusy("");
   }
   async function rewrite() {
@@ -8209,10 +8458,17 @@ function AdaptModal({ recipe, onSaveRecipe, onEditNew, onClose }) {
           <button className="btn btn-outline" style={row} disabled={!!busy} onClick={splitNote}>
             🍽 <strong>Split the batch</strong> — a quick plan for tonight {busy === "split" && "…"}
           </button>
-          <button className="btn btn-outline" style={row} disabled={!!busy} onClick={splitVersion}>
-            📋 <strong>Save a split-batch version</strong> — steps for each person, ready for Cook Mode {busy === "splitv" && "…"}
-          </button>
         </>}
+        {chosen.length > 0 && (existing.length
+          ? <>
+              <p style={{fontSize:13,color:"var(--ink-mid)",margin:"4px 0 8px"}}>This recipe already has versions: <strong>{existing.join(", ")}</strong>. Tap ▶ Cook and pick who's having what.</p>
+              <button className="btn btn-outline" style={row} disabled={!!busy} onClick={buildVersions}>
+                🌶 <strong>Rebuild the versions</strong> — {wantVersions.length >= 2 ? wantVersions.join(", ") : existing.join(", ")} {busy === "versions" && "…"}
+              </button>
+            </>
+          : <button className="btn btn-outline" style={row} disabled={!!busy} onClick={buildVersions}>
+              🌶 <strong>Build versions into this recipe</strong> — {wantVersions.length >= 2 ? wantVersions.join(", ") : "No heat, Mild, Hot"}; Cook Mode shows only the steps for what you're making {busy === "versions" && "…"}
+            </button>)}
         {person && <>
           <button className="btn btn-outline" style={row} disabled={!!busy} onClick={splitPlate}>
             🍽 <strong>Split plate</strong> — keep the recipe, note how to make {person.name}'s plate {busy === "plate" && "…"}
