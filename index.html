@@ -2254,6 +2254,9 @@ function matchStepIngredients(stepText, ings) {
   for (const pr of profiles) {
     for (const ph of pr.phrases) {
       let hits = cmFindPhrase(toks, ph).filter(h => !anyOtherOwns(pr, h, ph.length));
+      // a partial phrase that is another ingredient's whole name belongs to that ingredient
+      // ("pinch of salt" is the plain "salt" line, not "kosher salt")
+      if (hits.length && ph !== pr.phrases[0] && profiles.some(o => o.idx !== pr.idx && o.full.join(" ") === ph.join(" "))) hits = [];
       if (hits.length && ph !== pr.phrases[0]) {
         // same partial phrase claimed by another ingredient with better coverage ("kosher salt and pepper" vs "sea salt and pepper")
         const rivals = profiles.filter(o => o.idx !== pr.idx && o.phrases.some(op => op.join(" ") === ph.join(" ")));
