@@ -2085,6 +2085,45 @@ function cmBestUnit(n, unit) {
   if (unit === "lb" && clean(n * 16)) return { n: n * 16, unit: "oz" };
   return { n, unit };
 }
+// Measure-able volume: "18 ⅔ tbsp" -> "1 cup + 2 tbsp + 2 tsp", "9 ⅓ tbsp" -> "½ cup + 1 tbsp + 1 tsp",
+// "5 ¼ tsp" -> "1 tbsp + 2 ¼ tsp". Returns null when the amount already reads cleanly.
+function cmKitchenVolume(n, unit) {
+  if (n == null || !["cup","tbsp","tsp"].includes(unit)) return null;
+  const T = unit === "cup" ? n * 48 : unit === "tbsp" ? n * 3 : n;   // teaspoons
+  if (T < 3) return null;                                             // small amounts stay tsp
+  const near = (x, v) => Math.abs(x - v) < 0.02;
+  const fracOk = (x, list) => { const r = x - Math.floor(x + 1e-9); return r < 0.02 || r > 0.98 || list.some(v => near(r, v)); };
+  // already easy to measure in its own unit
+  if (unit === "cup" && fracOk(n, [0.25, 1/3, 0.5, 2/3, 0.75])) return null;
+  if (unit === "tbsp" && n <= 4 && fracOk(n, [0.25, 1/3, 0.5, 2/3, 0.75])) return null;
+  if (unit === "tsp" && T < 3.01) return null;
+  // build candidates: cups (whole + standard fraction) then whole tbsp then tsp to the nearest ¼; fewest parts wins
+  const build = cups => {
+    let rem = T - cups * 48; const parts = [];
+    if (cups > 0) parts.push(cmFormatNumber(cups) + " " + (cups > 1 ? "cups" : "cup"));
+    const tb = Math.floor(rem / 3 + 1e-6);
+    if (tb > 0) { parts.push(tb + " tbsp"); rem -= tb * 3; }
+    rem = Math.round(rem * 4) / 4;
+    if (rem >= 0.25) parts.push(cmFormatNumber(rem) + " tsp");
+    return parts;
+  };
+  const c = T / 48;
+  // within ~1 tsp of a clean cup measure: just say the cup measure
+  for (let w = Math.floor(c); w <= Math.floor(c) + 1; w++) for (const f of [0, 0.25, 1/3, 0.5, 2/3, 0.75]) {
+    const v = w + f; if (v > 0 && Math.abs(T - v * 48) <= 0.5) return cmFormatNumber(v) + " " + (v > 1 ? "cups" : "cup");
+  }
+  let best = null;
+  if (T >= 12) {
+    for (const f of [0, 0.25, 1/3, 0.5, 2/3, 0.75]) {
+      const cups = Math.floor(c + 1e-9) + f;
+      if (cups > c + 1e-6) continue;
+      const parts = build(cups);
+      if (T - cups * 48 >= 12 - 1e-6) continue;   // 4+ tbsp left over means a bigger cup measure fits
+      if (!best || parts.length < best.length || (parts.length === best.length && cups > best.cups)) { best = parts; best.cups = cups; }
+    }
+  } else best = build(0);
+  return best && best.length > 1 ? best.join(" + ") : null;
+}
 function cmUnitLabel(unit, n) {
   if (!unit) return "";
   const plural = n != null && n > 1;
@@ -2110,7 +2149,8 @@ function scaleIng(p, scale) {
     else { amount = cmFormatNumber(p.qty * s) + "–" + cmFormatNumber(p.qtyMax * s); unit = p.unit; }
   }
   const unitLabel = cmUnitLabel(unit, a.n);
-  const bits = [amount, unitLabel].filter(Boolean).join(" ");
+  const combo = p.qtyMax == null ? cmKitchenVolume(a.n, unit) : null;
+  const bits = combo || [amount, unitLabel].filter(Boolean).join(" ");
   const sizeTxt = p.sizeNote ? (/^(large|medium|small|whole|extra-large|jumbo)$/i.test(p.sizeNote) ? p.sizeNote : "(" + p.sizeNote.replace(/pounds?/i, "lb").replace(/ounces?/i, "oz") + ")") : "";
   let itemTxt = p.item;
   if (!unit && a.n != null && p.item && !/\s(and|or|&)\s/i.test(p.item)) { const w = p.item.split(/\s+/); const last = w[w.length - 1]; if (a.n > 1 && !/s$/i.test(last)) w[w.length - 1] = cmPluralize(last, a.n); else if (a.n <= 1 && /s$/i.test(last) && !/ss$/i.test(last)) w[w.length - 1] = cmPluralize(last, a.n); itemTxt = w.join(" "); }
