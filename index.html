@@ -940,7 +940,7 @@ function uid() { return "r" + Math.random().toString(36).slice(2,9); }
 // added without a full recipe (calendar quick-add, food log, meal plan).
 async function estimateNutritionForFood(foodName) {
   try {
-    const prompt = `Estimate typical nutrition for one serving of "${foodName}" as it would commonly be prepared at home. Return ONLY a JSON object, no markdown, no extra text, with these exact numeric fields (no units, just numbers, reasonable single-serving estimates): {"calories":0,"protein":0,"carbs":0,"fat":0}`;
+    const prompt = `Estimate nutrition for one serving of "${foodName}". If it is a restaurant, chain or packaged item you know, use its published nutrition; otherwise use a typical portion as served. Return ONLY a JSON object, no markdown, no extra text, with these exact numeric fields (no units, just numbers, reasonable single-serving estimates): {"calories":0,"protein":0,"carbs":0,"fat":0}`;
     const response = await fetch(`${SUPABASE_URL}/functions/v1/claude-sync`, {
       method: "POST",
       headers: {
@@ -9612,18 +9612,19 @@ function FoodLogTab({ recipes=[] }) {
     if (!name || estimating) return;
     setEstimating(true);
     try {
-      const prompt = `Estimate typical nutrition for "${name}" as it would commonly be prepared/eaten. Return ONLY a JSON object, no markdown, no extra text: {"calories":0,"carbs":0,"protein":0,"fat":0}`;
-      const response = await fetch(`${SUPABASE_URL}/functions/v1/claude-sync`, {
-        method: "POST",
-        headers: { "Content-Type":"application/json", "apikey":SUPABASE_KEY, "Authorization":`Bearer ${SUPABASE_KEY}`, "x-claude-secret":"henschel-claude-2026" },
-        body: JSON.stringify({ action:"ai", content:prompt, max_tokens:200 })
-      });
-      const wrapper = await response.json();
-      if (wrapper.error) throw new Error(wrapper.error);
-      const text = (wrapper.data.content||[]).map(b=>b.text||"").join("");
-      const clean = text.replace(/```json|```/g,"").trim();
-      const n = JSON.parse(clean);
-      await addEntry({ name, calories: n.calories??null, carbs: n.carbs??null, protein: n.protein??null, fat: n.fat??null });
+      // Restaurant and packaged foods use the chain's published numbers, and a
+      // meal is split into its items so one bad guess is easy to spot and fix.
+      const t = await aiAsk(`Someone ate: "${name}".
+Split it into its separate items. For each item, use the restaurant's or brand's published nutrition when it's a chain or packaged item you know (Olive Garden, McDonald's, Wendy's, Subway, White Castle, Buffalo Wild Wings, etc.); otherwise estimate a typical portion as served. Count quantities as written ("4 breadsticks" = 4; "double salad" = 2 servings; "large fry" = the large size).
+Return ONLY JSON: {"place":"restaurant or brand, or empty","items":[{"name":"short name with quantity","calories":0,"carbs":0,"protein":0,"fat":0}]}`, 700);
+      const j = aiJson(t);
+      const items = (j.items || []).filter(i => i && i.name);
+      if (!items.length) throw new Error("no items");
+      const place = (j.place || "").trim();
+      for (const i of items) {
+        await addEntry({ name: (place && !i.name.toLowerCase().includes(place.toLowerCase()) ? place + " · " : "") + i.name,
+          calories: i.calories ?? null, carbs: i.carbs ?? null, protein: i.protein ?? null, fat: i.fat ?? null });
+      }
     } catch(e) {
       await addEntry({ name, calories: manualCal?+manualCal:null, carbs: manualCarbs?+manualCarbs:null });
     }
@@ -9834,6 +9835,8 @@ function FoodLogTab({ recipes=[] }) {
 
   async function logWeight() {
     const w = parseFloat(String(weightInput).replace(/[^0-9.]/g,""));
+    const lo = weightUnit === "kg" ? 23 : 50, hi = weightUnit === "kg" ? 450 : 1000;
+    if (!(w >= lo && w <= hi)) { alert(`${weightInput} ${weightUnit} doesn't look like a weight. Check the number and try again.`); return; }
     if (!w || w<=0) return;
     const existing = entries.find(e=>e.person===activePerson && e.date===viewDate && isWeigh(e));
     if (existing) await removeEntry(existing.id);
