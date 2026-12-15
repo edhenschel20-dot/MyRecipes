@@ -1708,7 +1708,7 @@ function RecipeDetail({recipe,onBack,onEdit,onDelete,onCook,onLightbox,onSetRati
         {householdPeople().length>0&&<button className="btn btn-ghost rate-chip" title="Make it work for someone who won't eat part of it" onClick={()=>setAdapting(true)}>🔁 Adapt for…</button>}
       </div>
       <MealConflicts recipe={safe} />
-      <FeedbackLine recipeId={safe.id} />
+      <FeedbackLine recipeId={safe.id} recipe={safe} />
       <PlateHint recipe={safe} servings={servings} />
       {picking&&<VersionPicker recipe={safe} onClose={()=>setPicking(false)} onCook={sel=>{setPicking(false); onCook(applyVersions(safe, sel), scale);}} />}
       {adapting&&<AdaptModal recipe={safe} onSaveRecipe={r=>onSaveRecipe&&onSaveRecipe(r)} onEditNew={r=>{setAdapting(false); onEdit(r);}} onClose={()=>setAdapting(false)} />}
@@ -2627,12 +2627,12 @@ function applyVersions(recipe, selection) {
   let splitShown = false;
   (recipe.steps || []).forEach(raw => {
     const { tags, text } = splitVersionTag(raw);
-    if (tags.some(isSplitTag)) { if (multi) { steps.push(text + " " + splitText); stepTags.push([]); splitShown = true; } return; }
+    if (tags.some(isSplitTag)) { if (multi) { steps.push(text + " " + splitText); stepTags.push(["__split"]); splitShown = true; } return; }
     const vt = tags;
     if (!vt.length) { steps.push(text); stepTags.push([]); return; }
     const sh = shareOf(vt);
     if (sh <= 0) return;
-    if (multi && !splitShown) { steps.push("Split the batch. " + splitText); stepTags.push([]); splitShown = true; }
+    if (multi && !splitShown) { steps.push("Split the batch. " + splitText); stepTags.push(["__split"]); splitShown = true; }
     let t = text;
     if (sh < 0.999) { try { t = scaleStepText(text, sh, baseIngs, matchStepIngredients(text, baseIngs), x => x).text; } catch (e) {} }
     steps.push(multi ? label(vt) + ": " + t : t);
@@ -2649,6 +2649,7 @@ function applyVersions(recipe, selection) {
 function versionFilterMatches(matched, stepTags, ingTags, ings) {
   if (!ingTags || !ingTags.length) return matched;
   const st = stepTags || [];
+  if (st.includes("__split")) return []; // "Divide it: … Hot for Ed" is not a call for hot sauce
   const fit = idx => {
     const it = ingTags[idx] || [];
     if (!st.length) return it.length ? 0 : 2; // shared steps never show version-only lines
@@ -8353,7 +8354,7 @@ function feedbackFor(recipeId) {
 function feedbackSummary(recipes) {
   if (!MEAL_FEEDBACK.length) return "";
   // A deleted recipe keeps its saved title, so a 👎 is never forgotten.
-  const title = f => { const r = recipes.find(x => x.id === f.recipe_id); return r ? r.title : (f.recipe_title ? f.recipe_title + " (deleted from our recipes)" : null); };
+  const title = f => { const r = recipes.find(x => x.id === f.recipe_id); if (r) return r.title; if (String(f.recipe_id).startsWith("place:")) return f.recipe_title ? f.recipe_title + " (restaurant/takeout)" : null; return f.recipe_title ? f.recipe_title + " (deleted from our recipes)" : null; };
   const lines = householdPeople().map(p => {
     const mine = MEAL_FEEDBACK.filter(f => f.member_id === p.id);
     const pick = v => [...new Set(mine.filter(f => f.verdict === v).map(title).filter(Boolean))].slice(0, v === "no" ? 40 : 15);
@@ -8381,8 +8382,26 @@ function dislikeChoices(recipe) {
   });
   return out.slice(0, 14);
 }
+// Restaurant / takeout meals from the food log (afternoon on), grouped by
+// place: "Olive Garden · Chicken Parmigiana" + "Olive Garden · Breadsticks".
+function logTimeHour(t) { const m = String(t || "").match(/(\d{1,2}):(\d{2})\s*([AaPp][Mm])?/); if (!m) return null; let h = +m[1]; if (m[3]) { const pm = /p/i.test(m[3]); if (pm && h < 12) h += 12; if (!pm && h === 12) h = 0; } return h; }
+function placeMealsOn(date) {
+  const groups = new Map();
+  loadFoodLog().filter(e => e.date === date && e.weight == null && !(e.name || "").startsWith("⚖️") && (e.calories || 0) > 0 && (!e.source || e.source.startsWith("usual:")))
+    .filter(e => { const h = logTimeHour(e.time); return h == null || h >= 15; })
+    .forEach(e => {
+      const name = String(e.name || "").trim();
+      const place = name.includes(" · ") ? name.split(" · ")[0].trim() : name;
+      const k = "place:" + place.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+      const g = groups.get(k) || { slot: "dinner", date, entry: {}, recipe: { id: k, title: place, isPlace: true }, choices: [] };
+      const item = (name.includes(" · ") ? name.split(" · ").slice(1).join(" · ") : name).replace(/\([^)]*\)/g, "").replace(/\s+/g, " ").trim().toLowerCase();
+      if (item && !g.choices.includes(item)) g.choices.push(item);
+      groups.set(k, g);
+    });
+  return [...groups.values()];
+}
 const FEEDBACK_DISMISS_KEY = "recipebook_feedback_dismissed_v1";
-function FeedbackCard({ recipes }) {
+function FeedbackCard({ recipes, force, onClose }) {
   const [rows, setRows] = useState(MEAL_FEEDBACK);
   const [picks, setPicks] = useState({});
   const [why, setWhy] = useState({});       // { memberId: ["mushrooms", …] } after a 👎
@@ -8391,7 +8410,7 @@ function FeedbackCard({ recipes }) {
   const [saving, setSaving] = useState(false);
   const [ready, setReady] = useState(false);
   useEffect(() => { fetchFeedback().then(r => { setRows(r.slice()); setReady(true); }); }, []);
-  if (!ready) return null;
+  if (!ready && !force) return null;
   const now = new Date();
   const today = todayKey(), yest = addDays(today, -1);
   const late = now.getHours() >= 19;
@@ -8399,13 +8418,15 @@ function FeedbackCard({ recipes }) {
   [[yest, ["breakfast", "lunch", "dinner"]], [today, late ? ["breakfast", "lunch", "dinner"] : now.getHours() >= 14 ? ["breakfast", "lunch"] : []]].forEach(([d, slots]) => {
     calendarMealsOn(d, recipes).filter(m => slots.includes(m.slot) && !m.entry.leftover).forEach(m => cands.push({ ...m, date: d }));
   });
+  // Restaurant nights and takeout, from the food log.
+  [yest, ...(late ? [today] : [])].forEach(d => placeMealsOn(d).forEach(m => cands.push(m)));
   const key = m => `${m.date}|${m.slot}|${m.recipe.id}`;
-  const open = cands.filter(m => !dismissed.includes(key(m)) && !rows.some(f => f.date === m.date && f.recipe_id === m.recipe.id)).reverse();
+  const open = force ? [force] : cands.filter(m => !dismissed.includes(key(m)) && !rows.some(f => f.date === m.date && f.recipe_id === m.recipe.id)).reverse();
   if (!open.length) return null;
   const m = open[0];
   const people = householdPeople().filter(p => !m.entry.forMember || p.id === m.entry.forMember);
-  const choices = dislikeChoices(m.recipe);
-  function dismiss() { const d = [...dismissed, key(m)].slice(-60); setDismissed(d); setPicks({}); try { localStorage.setItem(FEEDBACK_DISMISS_KEY, JSON.stringify(d)); } catch {} }
+  const choices = m.choices || dislikeChoices(m.recipe);
+  function dismiss() { if (force) { onClose && onClose(); return; } const d = [...dismissed, key(m)].slice(-60); setDismissed(d); setPicks({}); try { localStorage.setItem(FEEDBACK_DISMISS_KEY, JSON.stringify(d)); } catch {} }
   async function save() {
     const out = Object.entries(picks).filter(([, v]) => v).map(([pid, v]) => ({ id: `fb-${m.date}-${m.slot}-${m.recipe.id}-${pid}`, date: m.date, slot: m.slot, recipe_id: m.recipe.id, recipe_title: m.recipe.title, member_id: pid, verdict: v }));
     if (!out.length) return dismiss();
@@ -8421,14 +8442,14 @@ function FeedbackCard({ recipes }) {
         const next = [...cur, ...add.filter(a => !cur.some(c => c.toLowerCase() === a))];
         if (next.length !== cur.length) await saveHouseholdMember({ ...mem, wont_eat: next });
       }
-      await sbUpsert("meal_feedback", out); MEAL_FEEDBACK = [...MEAL_FEEDBACK.filter(f => !out.some(o => o.id === f.id)), ...out]; setRows(MEAL_FEEDBACK.slice()); setPicks({}); setWhy({}); setWhyText({}); }
+      await sbUpsert("meal_feedback", out); MEAL_FEEDBACK = [...MEAL_FEEDBACK.filter(f => !out.some(o => o.id === f.id)), ...out]; setRows(MEAL_FEEDBACK.slice()); setPicks({}); setWhy({}); setWhyText({}); if (force && onClose) onClose(); }
     catch (e) { alert("Couldn't save: " + e.message); }
     setSaving(false);
   }
-  const when = m.date === today ? (m.slot === "dinner" ? "tonight" : "today") : (m.slot === "dinner" ? "last night" : "yesterday");
+  const when = force ? "today" : m.date === today ? (m.slot === "dinner" ? "tonight" : "today") : (m.slot === "dinner" ? "last night" : "yesterday");
   return (
     <div style={{background:"var(--cream)",border:"2px solid var(--saffron)",borderRadius:8,padding:12,margin:"10px 0"}}>
-      <div style={{fontWeight:700,fontSize:15,marginBottom:2}}>How was the {m.recipe.title}?</div>
+      <div style={{fontWeight:700,fontSize:15,marginBottom:2}}>How was {m.recipe.isPlace ? "" : "the "}{m.recipe.title}?</div>
       <div style={{fontSize:12,color:"var(--ink-light)",marginBottom:8}}>{when} · tap for anyone who ate</div>
       {people.map(p => (
         <div key={p.id} style={{display:"flex",alignItems:"center",gap:4,flexWrap:"wrap",marginBottom:4}}>
@@ -8460,13 +8481,23 @@ function FeedbackCard({ recipes }) {
   );
 }
 // One line on a recipe page: how it went last time, per person.
-function FeedbackLine({ recipeId }) {
+function FeedbackLine({ recipeId, recipe }) {
   const [, setTick] = useState(0);
+  const [rating, setRating] = useState(false);
   useEffect(() => { if (!MEAL_FEEDBACK.length) fetchFeedback().then(() => setTick(t => t + 1)); }, [recipeId]);
   const fb = feedbackFor(recipeId);
-  if (!fb.length) return null;
   const emo = v => (FEEDBACK_VERDICTS.find(x => x[0] === v) || [])[1] || "";
-  return <div style={{fontSize:13,color:"var(--ink-mid)",padding:"2px 4px 6px"}}>Last time: {fb.map(f => `${memberName(f.member_id)} ${emo(f.verdict)}`).join(" · ")}</div>;
+  const h = new Date().getHours();
+  const slot = h < 11 ? "breakfast" : h < 15 ? "lunch" : "dinner";
+  return (
+    <div style={{padding:"2px 4px 6px"}}>
+      <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap",fontSize:13,color:"var(--ink-mid)"}}>
+        {fb.length > 0 && <span>Last time: {fb.map(f => `${memberName(f.member_id)} ${emo(f.verdict)}`).join(" · ")}</span>}
+        {recipe && !rating && <button className="btn btn-ghost btn-sm" style={{padding:"2px 8px"}} onClick={() => setRating(true)}>😋 Rate it</button>}
+      </div>
+      {rating && <FeedbackCard recipes={[]} force={{ date: todayKey(), slot, recipe, entry: {} }} onClose={() => { setRating(false); setTick(t => t + 1); }} />}
+    </div>
+  );
 }
 
 
