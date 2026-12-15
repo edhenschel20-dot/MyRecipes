@@ -8352,10 +8352,11 @@ function feedbackFor(recipeId) {
 // Plain-text taste history for AI prompts.
 function feedbackSummary(recipes) {
   if (!MEAL_FEEDBACK.length) return "";
-  const title = id => { const r = recipes.find(x => x.id === id); return r ? r.title : null; };
+  // A deleted recipe keeps its saved title, so a 👎 is never forgotten.
+  const title = f => { const r = recipes.find(x => x.id === f.recipe_id); return r ? r.title : (f.recipe_title ? f.recipe_title + " (deleted from our recipes)" : null); };
   const lines = householdPeople().map(p => {
     const mine = MEAL_FEEDBACK.filter(f => f.member_id === p.id);
-    const pick = v => [...new Set(mine.filter(f => f.verdict === v).map(f => title(f.recipe_id)).filter(Boolean))].slice(0, 15);
+    const pick = v => [...new Set(mine.filter(f => f.verdict === v).map(title).filter(Boolean))].slice(0, v === "no" ? 40 : 15);
     const parts = [];
     if (pick("loved").length) parts.push("loved " + pick("loved").join("; "));
     if (pick("ok").length) parts.push("was fine with " + pick("ok").join("; "));
@@ -8365,10 +8366,27 @@ function feedbackSummary(recipes) {
   }).filter(Boolean);
   return lines.length ? "How meals actually went:\n" + lines.join("\n") : "";
 }
+// Ingredients someone might be reacting to after a 👎: the recipe's foods,
+// minus basics nobody dislikes (salt, oil, flour…).
+const DISLIKE_SKIP_RE = /^(kosher |sea |table )?salt\b|^(black |white )?pepper$|\boil\b|^water\b|^ice\b|cooking spray|baking (soda|powder)|cornstarch|^(all-purpose |ap )?flour|^(granulated |white |brown |powdered )?sugar$|^butter$|^eggs?$|^milk$/i;
+function dislikeChoices(recipe) {
+  const out = [];
+  (recipe.ingredients || []).forEach(raw => {
+    let p; try { p = parseIngLine(typeof raw === "string" ? raw : String(raw || "")); } catch (e) { return; }
+    if (!p || p.header) return;
+    let it = String(p.item || "").replace(/\([^)]*\)/g, " ").split(/,| or |;/)[0].replace(/\b(fresh|chopped|minced|diced|sliced|grated|shredded|optional|large|small|medium|boneless|skinless|divided|jarred|finely|thinly)\b/gi, " ").replace(/\s+/g, " ").trim().toLowerCase();
+    if (!it || it.length < 3 || DISLIKE_SKIP_RE.test(it)) return;
+    it = it.split(" ").slice(0, 4).join(" ");
+    if (!out.includes(it)) out.push(it);
+  });
+  return out.slice(0, 14);
+}
 const FEEDBACK_DISMISS_KEY = "recipebook_feedback_dismissed_v1";
 function FeedbackCard({ recipes }) {
   const [rows, setRows] = useState(MEAL_FEEDBACK);
   const [picks, setPicks] = useState({});
+  const [why, setWhy] = useState({});       // { memberId: ["mushrooms", …] } after a 👎
+  const [whyText, setWhyText] = useState({}); // { memberId: "something else" }
   const [dismissed, setDismissed] = useState(() => { try { return JSON.parse(localStorage.getItem(FEEDBACK_DISMISS_KEY) || "[]"); } catch { return []; } });
   const [saving, setSaving] = useState(false);
   const [ready, setReady] = useState(false);
@@ -8386,12 +8404,24 @@ function FeedbackCard({ recipes }) {
   if (!open.length) return null;
   const m = open[0];
   const people = householdPeople().filter(p => !m.entry.forMember || p.id === m.entry.forMember);
+  const choices = dislikeChoices(m.recipe);
   function dismiss() { const d = [...dismissed, key(m)].slice(-60); setDismissed(d); setPicks({}); try { localStorage.setItem(FEEDBACK_DISMISS_KEY, JSON.stringify(d)); } catch {} }
   async function save() {
-    const out = Object.entries(picks).filter(([, v]) => v).map(([pid, v]) => ({ id: `fb-${m.date}-${m.slot}-${m.recipe.id}-${pid}`, date: m.date, slot: m.slot, recipe_id: m.recipe.id, member_id: pid, verdict: v }));
+    const out = Object.entries(picks).filter(([, v]) => v).map(([pid, v]) => ({ id: `fb-${m.date}-${m.slot}-${m.recipe.id}-${pid}`, date: m.date, slot: m.slot, recipe_id: m.recipe.id, recipe_title: m.recipe.title, member_id: pid, verdict: v }));
     if (!out.length) return dismiss();
     setSaving(true);
-    try { await sbUpsert("meal_feedback", out); MEAL_FEEDBACK = [...MEAL_FEEDBACK.filter(f => !out.some(o => o.id === f.id)), ...out]; setRows(MEAL_FEEDBACK.slice()); setPicks({}); }
+    try {
+      // "What didn't you like?" picks go on that person's won't-eat list.
+      for (const [pid, v] of Object.entries(picks)) {
+        if (v !== "no") continue;
+        const add = [...(why[pid] || []), ...String(whyText[pid] || "").split(",").map(x => x.trim().toLowerCase()).filter(Boolean)];
+        const mem = HOUSEHOLD.find(x => x.id === pid);
+        if (!add.length || !mem) continue;
+        const cur = mem.wont_eat || [];
+        const next = [...cur, ...add.filter(a => !cur.some(c => c.toLowerCase() === a))];
+        if (next.length !== cur.length) await saveHouseholdMember({ ...mem, wont_eat: next });
+      }
+      await sbUpsert("meal_feedback", out); MEAL_FEEDBACK = [...MEAL_FEEDBACK.filter(f => !out.some(o => o.id === f.id)), ...out]; setRows(MEAL_FEEDBACK.slice()); setPicks({}); setWhy({}); setWhyText({}); }
     catch (e) { alert("Couldn't save: " + e.message); }
     setSaving(false);
   }
@@ -8407,6 +8437,18 @@ function FeedbackCard({ recipes }) {
             <button key={v} title={label} className={`btn btn-sm ${picks[p.id] === v ? "btn-primary" : "btn-ghost"}`} style={{padding:"4px 8px",fontSize:17,lineHeight:1}}
               onClick={() => setPicks(x => ({ ...x, [p.id]: x[p.id] === v ? null : v }))}>{emo}</button>
           ))}
+          {picks[p.id] === "no" && (
+            <div style={{flexBasis:"100%",margin:"4px 0 6px 52px"}}>
+              <div style={{fontSize:12,color:"var(--ink-mid)",marginBottom:4}}>What didn't {p.name} like? <span style={{color:"var(--ink-light)"}}>Picks go on {p.name}'s won't-eat list. Skip if it was just this dish.</span></div>
+              <div style={{display:"flex",flexWrap:"wrap",gap:4}}>
+                {choices.map(c => { const on = (why[p.id] || []).includes(c); return (
+                  <button key={c} className={`btn btn-sm ${on ? "btn-primary" : "btn-outline"}`} style={{textTransform:"none",letterSpacing:0,fontWeight:400,padding:"2px 8px"}}
+                    onClick={() => setWhy(w => { const cur = w[p.id] || []; return { ...w, [p.id]: on ? cur.filter(x => x !== c) : [...cur, c] }; })}>{c}</button>); })}
+              </div>
+              <input className="search-input" style={{width:"100%",marginTop:4,fontSize:13}} placeholder="Something else? (e.g. the sauce, too spicy)"
+                value={whyText[p.id] || ""} onChange={e => setWhyText(w => ({ ...w, [p.id]: e.target.value }))} />
+            </div>
+          )}
         </div>
       ))}
       <div style={{display:"flex",gap:8,marginTop:8}}>
@@ -8562,7 +8604,7 @@ function HelperTab({ recipes, onOpen, onNewRecipe, onPlanned }) {
       const ctx = await helperContext(recipes);
       const t = await aiAsk(`You are our family's food helper. Use what you know about us below.\n\n${ctx}\n\n`
         + `Question: ${question}\n\n`
-        + `Rules: prefer recipes from our library and use their exact id as recipeId. A brand-new idea has recipeId null. Never suggest anything that centers on a food someone won't eat; if one person needs a version (plain, no heat), say how in "everyone". Don't repeat anything eaten in the last 7 days unless asked. Lean on what's in the pantry and on sale when it fits. Sides: prefer side recipes from our library (with their id), otherwise simple sides we'd actually eat.\n`
+        + `Rules: prefer recipes from our library and use their exact id as recipeId. A brand-new idea has recipeId null. Never suggest anything that centers on a food someone won't eat, and never suggest (even as a new idea) a dish someone didn't like, including ones deleted from our recipes; if one person needs a version (plain, no heat), say how in "everyone". Don't repeat anything eaten in the last 7 days unless asked. Lean on what's in the pantry and on sale when it fits. Sides: prefer side recipes from our library (with their id), otherwise simple sides we'd actually eat.\n`
         + `Return ONLY JSON: {"intro":"one short sentence","picks":[{"recipeId":"id or null","title":"","date":"YYYY-MM-DD or empty","why":"one sentence","everyone":"how it works for each person, one short sentence","lighter":"one short tip for the dieter's plate, or empty","sides":[{"recipeId":"id or null","title":""}]}]}`, 4000);
       const j = aiJson(t);
       (j.picks || []).forEach(p => {
