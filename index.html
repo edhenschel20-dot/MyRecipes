@@ -2535,8 +2535,25 @@ function recipeVersions(recipe) {
   return list.length >= 2 ? list.map((v, i) => [v, i]).sort((a, b) => (versionRank(a[0]) - versionRank(b[0])) || (a[1] - b[1])).map(x => x[0]) : [];
 }
 // Which version a household member gets by default, from their heat level.
+// Topping/ingredient versions ("With sour cream" / "No sour cream"): anyone
+// whose won't-eat list names the food gets the "No …" version.
+const VERSION_NEG_RE = /^\s*(no|without|hold(\s+the)?|skip(\s+the)?)\s+/i;
+const versionFood = v => String(v || "").replace(VERSION_NEG_RE, "").replace(/^\s*(with|extra|add)\s+/i, "").trim().toLowerCase();
+function foodVersionFor(person, versions) {
+  const fv = versions.filter(v => versionHeat(v) == null);
+  if (fv.length !== versions.length) return "";
+  const negs = fv.filter(v => VERSION_NEG_RE.test(v));
+  if (!negs.length) return "";
+  const wont = ((person && person.wont_eat) || []).map(x => String(x).toLowerCase().trim()).filter(Boolean);
+  const skips = food => wont.some(w => food.includes(w) || w.includes(food));
+  const neg = negs.find(v => skips(versionFood(v)));
+  if (neg) return neg;
+  return fv.find(v => !VERSION_NEG_RE.test(v)) || "";
+}
 function defaultVersionFor(person, versions) {
   if (!versions.length) return "";
+  const food = foodVersionFor(person, versions);
+  if (food) return food;
   const byHeat = h => versions.find(v => versionHeat(v) === h);
   const want = (person && person.heat) || (person && person.plain ? "none" : "");
   const order = { none: ["none", "mild"], mild: ["mild", "none", "medium"], medium: ["medium", "hot", "mild"], hot: ["hot", "xhot", "medium"] }[want];
